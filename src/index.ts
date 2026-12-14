@@ -8,8 +8,13 @@ export type { ActivatePlan, Pending, SplitPlan } from './register.js'
 export { releaseIntent, widenedGapState } from './release.js'
 export type { Gap, ReleasePlan } from './release.js'
 export type {
+  ActivateOptions,
   ActivationPlanned,
   CommitWaitOptions,
+  RefundOptions,
+  RefundPlanned,
+  RegistrarPhase,
+  SwitchoverOptions,
   RecordsOptions,
   RegistrarOptions,
   RegisterOptions,
@@ -59,7 +64,31 @@ export {
   firstSigPush,
   SIGHASH_ALL,
 } from './sign.js'
-export type { OwnerRecord } from './sign.js'
+export type { OwnerRecord, SignatureOptions } from './sign.js'
+export { verifyMultisigFunding } from './sign.js'
+export {
+  BUDGETS_V2,
+  SEQUENCE_LOCK_TIME_ONLY,
+  acceptMultisigSigScript,
+  bareFunder,
+  ceilingV2,
+  checkCeiling,
+  checkReveal,
+  commitIntent,
+  commitStateOf,
+  deedStateBytes,
+  multisigBudget,
+  multisigKeys,
+  multisigSigLen,
+  proveSwitchover,
+  refundTx,
+  registerIntent,
+  releaseIntentV2,
+  revealCardHash,
+  revealCommitment,
+  withinCeiling,
+} from './v2.js'
+export type { CommitUtxo, GapV2, KindV2, Reveal } from './v2.js'
 export { classify } from './reject.js'
 export { toSafeJson, emptyTx, parseSignedBody } from './tx.js'
 export type { SignedBody } from './tx.js'

@@ -157,3 +157,70 @@ for (const network of committed) {
 export function readyMassOf(c: { readyMass?: number | undefined }): bigint | undefined {
   return c.readyMass === undefined ? undefined : BigInt(c.readyMass)
 }
+
+type Hex = string
+type OutpointPair = [Hex, number]
+
+/** One new-registry transaction as the reference implementation assembles it. */
+export interface AssemblyV2 {
+  kind: 'commit' | 'register' | 'refund' | 'transfer' | 'release'
+  network: string
+  request: {
+    coins?: { outpoint: OutpointPair; spk: Hex; value: number }[]
+    coin?: { outpoint: OutpointPair; spk: Hex; value: number }
+    changeSpk?: Hex
+    reveal?: {
+      name: string
+      ownerType: number
+      owner: Hex
+      funderSpk: Hex
+      salt: Hex
+      card: { blob: Hex; spenderType: number; spender: Hex } | null
+    }
+    gap?: { outpoint: OutpointPair; state: Hex }
+    commit?: OutpointPair
+    state?: Hex
+    funderSpk?: Hex
+    deed?: { outpoint: OutpointPair; state: Hex }
+    newOwnerType?: number
+    newOwner?: Hex
+    card?: { blob: Hex; spenderType: number; spender: Hex } | null
+    sweep?: { outpoint: OutpointPair; state: Hex; value: number }[]
+    witness?: number
+    pred?: { outpoint: OutpointPair; state: Hex }
+    succ?: { outpoint: OutpointPair; state: Hex }
+  }
+  feerate: number
+  funderSigLen: number
+  fee: number
+  txid: Hex
+  unsignedInputs: number[]
+  ownerInputs: number[]
+  safeJson: string
+  sighashes: { input: number; schnorr: Hex; ecdsa: Hex }[]
+}
+
+/**
+ * The corpus of the new registry of testnet-10. The replay reads the sections it names, so a
+ * section that the generator adds does not break it.
+ */
+export interface VectorsV2 {
+  manifest: { network: string; registryCovenantId: string }
+  sigScript: {
+    template: 'gap' | 'deed' | 'commit'
+    entry: string
+    dispatchTag: Hex
+    state: Hex
+    args: Record<string, string | number | null>
+    sigScript: Hex
+  }[]
+  assembly: AssemblyV2[]
+  ceiling: { kind: string; name: string | null; card: boolean; ceiling: number }[]
+  ceilingCheck: { why: string; paid: number; back: number; fee: number; limit: number; accepted: boolean }[]
+  multisigSigScript: { why: string; redeem: Hex; sigScript: Hex; accepted: boolean }[]
+}
+
+export const vectorsV2 = JSON.parse(readFileSync(new URL('testnet-10/vectors.v2.json', generated), 'utf8')) as VectorsV2
+if (vectorsV2.manifest.registryCovenantId !== client.protocolV2?.registryCovenantId) {
+  throw new Error('testnet-10: vectors.v2.json was written from another new registry than the bundled one')
+}

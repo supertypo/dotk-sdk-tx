@@ -121,7 +121,7 @@ export interface TransferPlan {
  * (`CardPlan.retires`).
  */
 export function transferIntent(
-  registry: Registry,
+  registry: Pick<Registry, 'registryCovenantId' | 'deed' | 'prefix'> & { params: { bond: number } },
   deedAbi: AbiContract,
   deed: Deed,
   newOwnerType: number,
@@ -206,6 +206,6 @@ export function transferIntent(
 }
 
 /** Where the deed sits once this transfer confirms. */
-export function deedAddressOfState(registry: Registry, state: DeedState): string {
+export function deedAddressOfState(registry: Pick<Registry, 'deed' | 'prefix'>, state: DeedState): string {
   return registry.deed.address(registry.prefix, stateBytes(state)).text
 }

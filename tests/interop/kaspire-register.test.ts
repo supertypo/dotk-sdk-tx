@@ -23,7 +23,7 @@ interface KaspireCore {
 }
 const kaspire: KaspireCore | null = WASM ? (createRequire(import.meta.url)(WASM) as KaspireCore) : null
 
-const dotk = new Dotk({ api: null, network: 'testnet-10' })
+const dotk = new Dotk({ genesisV2: null, api: null, network: 'testnet-10' })
 const registry = dotk.protocol
 
 const ownerKey = schnorr.utils.randomSecretKey()

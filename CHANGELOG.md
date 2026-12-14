@@ -2,6 +2,36 @@
 
 The record starts at 1.2.0.
 
+## 2.2.0
+
+- One version builds on both registries of a network, the old one and the new one that
+  `@dotk/sdk` bundles as `dotk.protocolV2`. It needs `@dotk/sdk` 2.2.0, which is not on the
+  registry yet. Mainnet has one registry in this version, and nothing changes there.
+- On a network with a new registry, every plan asks the node for its virtual DAA score, so a
+  `TxNode` must implement `daaScore()`. `txNodeOverWasm` and `txNodeOverWrpc` read it from
+  `getServerInfo`.
+- `Registrar.phase()` answers the era, `old`, `frozen` or `new`. The old registry takes no new
+  registration from `cutoff_daa - SPLIT_STOP_DAA` and no other build from
+  `cutoff_daa - OLD_STOP_DAA`. From `open_daa`, the node must prove the switchover before
+  anything builds on the new registry. `Registrar.proveSwitchover()` asks it, and a registrar keeps
+  a yes for its whole life.
+- In the `new` era, `planRegistration`, `register`, `planActivate`, `planTransfer`, `planRecords`
+  and `planRelease` build on the new registry. A registration there is a commit and a register.
+  `RegisterOptions` gains `salt`, `records` and `covering`. `RegistrationPlanned` gains `salt`,
+  and `planActivate` takes `ActivateOptions` with the same three fields.
+- `ReleaseOptions` gains `oldRegistry`, which releases a deed of the old registry in any era, and
+  `bounds`, the two gaps of the new registry that flank a name.
+- `Registrar.planCommitRefund()` and `refund()` take back the stake of a commit, in any era.
+- Every build on the new registry is held to a payer limit per kind before it is signed.
+- `Account.redeemScript` makes the account a schnorr multisig. The fee is measured on its
+  signature script, and `applySignatures` takes the canonical script and makes sure that every
+  signature in it is valid. `SignatureOptions.fundingRedeem` carries the redeem script there.
+  `AssembleOptions` gains `fundingSigLen` and `fundingComputeBudget`.
+- The builders of the new registry are exports: `commitIntent`, `registerIntent`, `refundTx`,
+  `releaseIntentV2`, `ceilingV2`, `checkCeiling`, `proveSwitchover` and the multisig helpers.
+- A deed of the new registry held under a P2SH or covenant-id owner neither transfers nor
+  releases through this version.
+
 ## 2.1.0
 
 - A fee carries no margin. It pays exactly what the node requires, about 4.8% less than before.

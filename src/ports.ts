@@ -88,4 +88,11 @@ export interface Account {
   address: string
   ownerType: number
   owner: string
+  /**
+   * The redeem script of a schnorr multisig account, hex, where `address` is its P2SH address.
+   * The fee is measured on the multisig's signature script, and every signature in it is
+   * verified. Such an account funds a commit, a register and a refund on the new registry. It
+   * cannot authorize a deed it owns, so it neither transfers nor releases one.
+   */
+  redeemScript?: string | undefined
 }

@@ -24,8 +24,21 @@ import {
   encodePendingDeedState,
   feeForName,
   names,
+  SPLIT_STOP_DAA,
+  type GapOut,
+  type GapStateV2,
+  type NeighbourGaps,
+  type RegistryV2,
+  RegistryMismatchError,
+  Version,
+  blake2b256,
+  encodeCommitState,
+  encodeGapStateV2,
+  equal,
+  funderHash,
+  phase as phaseOf,
 } from '@dotk/sdk'
-import { assemble, type Assembled } from './assemble.js'
+import { assemble, FUNDING_COMPUTE_BUDGET, FUNDING_SIG_SCRIPT_LEN, measuredClone, type Assembled } from './assemble.js'
 import {
   type DroppedSubname,
   type PlannedSubname,
@@ -34,7 +47,7 @@ import {
   refuseUnreachableSubnames,
 } from './records.js'
 import { assembleSweep, cardMint, type CardPlan, type CardSweep } from './cards.js'
-import { COINBASE_MATURITY, fullBlockHeadroom } from './mass.js'
+import { COINBASE_MATURITY, fullBlockHeadroom, massesOf, relayMinimumFee, requiredFee } from './mass.js'
 import { transactionId } from './sighash.js'
 
 import { CommitNotMinedError, NodeError, SubmitError, TxError, UndecodableCardError } from './errors.js'
@@ -47,6 +60,24 @@ import { activateIntent, splitIntent, type Pending } from './register.js'
 import { releaseIntent, type Gap } from './release.js'
 import { deedAddressOfState, transferIntent, type Deed, type DeedState } from './transfer.js'
 import { toSafeJson, type Outpoint, type Tx } from './tx.js'
+import {
+  ceilingV2,
+  checkCeiling,
+  commitIntent,
+  commitStateOf,
+  multisigBudget,
+  multisigKeys,
+  multisigSigLen,
+  proveSwitchover,
+  refundTx,
+  registerIntent,
+  releaseIntentV2,
+  type GapV2,
+  type Reveal,
+} from './v2.js'
+
+/** A key that no name holds in practice, so the API answers it with the top gap as its covering gap. */
+const TOP_PROBE_KEY = 'ff'.repeat(31) + 'fe'
 
 /** Headroom over the exact posting. It is ten times the storage floor a change output must clear. */
 const DEFAULT_REGISTRATION_BUFFER = 20_000_000n
@@ -138,6 +169,68 @@ export interface RegisterOptions extends CommitWaitOptions {
    * This method then ignores `minedPollMs` and `minedTimeoutMs`.
    */
   chainThroughMempool?: boolean | undefined
+  /**
+   * On the new registry, the 32-byte salt of the commitment, hex. It defaults to a random one.
+   * The plan returns it, and {@link Registrar.planActivate} needs it to rebuild the register.
+   */
+  salt?: string | undefined
+  /** On the new registry, records for a card that the register mints beside the deed. */
+  records?: Records | undefined
+  /**
+   * On the new registry, the gap covering the name's key, with its migration fields. Without an
+   * `api` you must give it. The node proves it either way.
+   */
+  covering?: GapOut | undefined
+}
+
+/** What a caller can tell the activation of a registration whose first half landed. */
+export interface ActivateOptions extends NodeCallOptions {
+  /** On the new registry, the salt that the registration plan returned. It is required there. */
+  salt?: string | undefined
+  /** On the new registry, the records that the registration committed to, if it carried a card. */
+  records?: Records | undefined
+  /** On the new registry, the gap covering the name's key. {@link RegisterOptions.covering} holds the rule. */
+  covering?: GapOut | undefined
+}
+
+/** Where a registrar builds, from what the node says about the switchover to the new registry. */
+export interface RegistrarPhase {
+  /**
+   * `old` builds on the old registry and `new` on the new one. `frozen` builds on neither, except
+   * the recovery set: a sweep, a release with `oldRegistry`, and a commit refund.
+   */
+  era: 'old' | 'frozen' | 'new'
+  /** The node's virtual DAA score, or null on a network with one registry. */
+  virtualDaa: number | null
+  /** Whether the old registry still takes a new registration. */
+  splitOpen: boolean
+  /** Whether the old registry still takes any other build. */
+  oldOpen: boolean
+  /** Whether the virtual DAA score reached the new registry's opening. */
+  opened: boolean
+  /** Whether this registrar saw the node prove the switchover. It stays true for its whole life. */
+  switched: boolean
+}
+
+/** What a caller can tell a switchover proof. */
+export interface SwitchoverOptions extends NodeCallOptions {
+  /** The top gap of the new registry, as the API serves it. Without it, this asks the API. */
+  top?: GapOut | undefined
+}
+
+/** What a caller can tell a commit refund. */
+export interface RefundOptions extends NodeCallOptions {
+  /** The commitment of the commit to refund, hex. Without it, this refunds the oldest that the API lists. */
+  commitment?: string | undefined
+}
+
+/** A commit refund, costed and ready to sign. */
+export interface RefundPlanned extends Planned {
+  commitment: string
+  /** The network fee, in sompi. The commit covenant holds it to `refund_fee` at most. */
+  fee: bigint
+  /** What comes back beyond the coin it spends: the commit's stake, less the fee. */
+  returned: bigint
 }
 
 /** Cost and shape of a registration, both halves judged together. */
@@ -157,6 +250,11 @@ export interface RegistrationPlanned {
    */
   commit: Planned
   reveal: Planned
+  /**
+   * The salt of a registration on the new registry, hex, and absent on the old one. Keep it until
+   * the register confirms, because only it rebuilds the register through {@link Registrar.planActivate}.
+   */
+  salt?: string | undefined
 }
 
 /** Cost and shape of the reveal on its own, for a registration whose commit already landed. */
@@ -177,6 +275,13 @@ export interface ReleaseOptions extends NodeCallOptions {
    * pass them, because only its bounds find a gap and nothing in the name yields them.
    */
   neighbours?: { pred: Gap; succ: Gap } | undefined
+  /**
+   * Release a deed of the old registry, whatever the phase. After the switchover the API answers
+   * for the new registry only, so pass `neighbours` with it.
+   */
+  oldRegistry?: boolean | undefined
+  /** On the new registry, the two gaps flanking the name, with their migration fields. The node proves them. */
+  bounds?: NeighbourGaps | undefined
 }
 
 /** Cost and shape of ending a registration. */
@@ -354,6 +459,10 @@ export class Registrar {
    * coin once the commit is mined, and a plan built in the meantime would take it from the reveal.
    */
   private readonly held = new Set<string>()
+  /** Whether the node proved the switchover to this registrar. Nothing resets it. */
+  private latched = false
+  /** How a funding input of this account signs. */
+  private readonly funder: { fundingSigLen: number; fundingComputeBudget: number; redeem?: Uint8Array }
 
   /**
    * Forget the coins of submissions whose outcome was unknown, a socket that dropped, a call that
@@ -392,6 +501,117 @@ export class Registrar {
     this.signer = options.signer
     this.account = options.account
     this.timeoutMs = options.timeoutMs === undefined ? DEFAULT_TIMEOUT_MS : options.timeoutMs
+    const redeemHex = options.account.redeemScript
+    if (redeemHex === undefined) {
+      this.funder = { fundingSigLen: FUNDING_SIG_SCRIPT_LEN, fundingComputeBudget: FUNDING_COMPUTE_BUDGET }
+    } else {
+      const redeem = bytesOf(redeemHex, 'redeem script')
+      const { keys } = multisigKeys(redeem)
+      const parsed = parseAddress(options.account.address, this.dotk.prefix)
+      if (parsed.version !== Version.ScriptHash || !equal(parsed.payload, blake2b256(redeem))) {
+        throw new ConfigError("the account's address is not the P2SH address of its redeem script")
+      }
+      this.funder = {
+        fundingSigLen: multisigSigLen(redeem),
+        fundingComputeBudget: multisigBudget(keys.length),
+        redeem,
+      }
+    }
+  }
+
+  /** What `assemble` needs to measure this account's funding inputs. */
+  private get signing(): { fundingSigLen: number; fundingComputeBudget: number } {
+    return { fundingSigLen: this.funder.fundingSigLen, fundingComputeBudget: this.funder.fundingComputeBudget }
+  }
+
+  /**
+   * Where this registrar builds now. On a network with one registry it is always the old one,
+   * with no node call. Otherwise the node's virtual DAA score places it, and from the new
+   * registry's opening the node must prove the switchover, as {@link proveSwitchover} does.
+   */
+  async phase(options?: NodeCallOptions): Promise<RegistrarPhase> {
+    const v2 = this.dotk.protocolV2
+    if (!v2) return { era: 'old', virtualDaa: null, splitOpen: true, oldOpen: true, opened: false, switched: false }
+    const daa = await this.virtualDaa(options)
+    const p = phaseOf(v2.params, daa)
+    let era: RegistrarPhase['era'] = 'frozen'
+    if (this.latched) era = 'new'
+    else if (p.oldOpen) era = 'old'
+    else if (p.opened && this.dotk.api && (await this.proveSwitchover(options))) era = 'new'
+    return { era, virtualDaa: daa, ...p, switched: this.latched }
+  }
+
+  /**
+   * Whether the node proves the switchover to the new registry, and the latch that keeps it.
+   *
+   * The API names the top gap, and the node must hold that exact state under the new registry's
+   * covenant id at exactly the gap value. The state must then pass the switchover rule at the
+   * node's virtual DAA score: the top gap ends at the last key, the migration root is set, every
+   * leaf migrated, and the DAA score reached the opening. A gap's address commits to its whole
+   * state, so an API that names a state the chain does not hold finds nothing at the node.
+   */
+  async proveSwitchover(options?: SwitchoverOptions): Promise<boolean> {
+    const v2 = this.dotk.protocolV2
+    if (!v2) throw new ConfigError('this network has no new registry, so there is no switchover to prove')
+    if (this.latched) return true
+    let top = options?.top
+    if (!top) {
+      const api = this.dotk.api
+      if (!api) {
+        throw new ConfigError(
+          'proving the switchover needs the top gap of the new registry. Configure `api`, or pass `top`'
+        )
+      }
+      try {
+        const answer = await api.key(TOP_PROBE_KEY, options)
+        if (answer.registryCovenantId.toLowerCase() !== v2.registryCovenantId) return false
+        top = answer.covering
+      } catch (e) {
+        // An answer for the new registry that the API's own health does not admit yet.
+        if (e instanceof RegistryMismatchError && e.actual.toLowerCase() === v2.registryCovenantId) return false
+        throw e
+      }
+      if (top?.root === undefined) return false
+    }
+    const state = gapStateV2Of(top, 'top')
+    const at = v2.gap.address(this.dotk.prefix, encodeGapStateV2(state)).text
+    const held = await this.asked('node', options, (signal) => this.node.utxosOf(at, signal ? { signal } : undefined))
+    if (proveSwitchover(v2, state, held, await this.virtualDaa(options))) this.latched = true
+    return this.latched
+  }
+
+  private async virtualDaa(options: NodeCallOptions | undefined): Promise<number> {
+    const daaScore = this.node.daaScore?.bind(this.node)
+    if (!daaScore) {
+      throw new TxError(
+        'this node reports no virtual DAA score, and this network has a new registry, so this package cannot say which registry it builds on'
+      )
+    }
+    return Number(await this.asked('node', options, (signal) => daaScore(signal ? { signal } : undefined)))
+  }
+
+  /** The registry a build of `what` goes to now, refused between the two registries. */
+  private async eraFor(what: string, options: NodeCallOptions | undefined): Promise<'old' | 'new'> {
+    const p = await this.phase(options)
+    if (p.era === 'frozen') {
+      throw new TxError(
+        `the old registry takes no ${what} this close to its cutoff, and the node does not prove the switchover to the new ` +
+          'registry yet. Try again once it does'
+      )
+    }
+    return p.era
+  }
+
+  /** The new registry, which a caller reaches only once {@link eraFor} answered `new`. */
+  private get v2(): RegistryV2 {
+    const v2 = this.dotk.protocolV2
+    if (!v2) throw new ConfigError('this network has no new registry')
+    return v2
+  }
+
+  /** The account's script, with its two version bytes, as a commit names its funder. */
+  private funderSpk(): Uint8Array {
+    return new Uint8Array([0, 0, ...scriptPublicKeyOf(this.account.address, this.dotk)])
   }
 
   /**
@@ -426,7 +646,14 @@ export class Registrar {
    * node and never from the API.
    */
   async deedOf(name: string, options?: NodeCallOptions): Promise<Deed> {
-    const registry = this.dotk.protocol
+    return this.deedAt(this.latched ? this.v2 : this.dotk.protocol, name, options)
+  }
+
+  private async deedAt(
+    registry: Pick<RegistryV2, 'deed' | 'prefix' | 'registryCovenantId'>,
+    name: string,
+    options?: NodeCallOptions
+  ): Promise<Deed> {
     const bare = this.dotk.normalize(name)
     const state: DeedState = {
       key: this.dotk.keyOf(bare),
@@ -640,10 +867,16 @@ export class Registrar {
    * new owner's card seats the `sub:` entries `records` names and no other.
    */
   async planTransfer(name: string, to: string, options?: TransferOptions): Promise<TransferPlanned> {
-    const registry = this.dotk.protocol
     const recipient = parseAddress(to, this.dotk.prefix)
     const target = ownerOfParsed(recipient)
     this.requireSigner()
+    const era = await this.eraFor('transfer', options)
+    const registry = era === 'new' ? this.v2 : this.dotk.protocol
+    if (era === 'new' && this.account.ownerType === OwnerType.ScriptHash) {
+      throw new TxError(
+        'a deed of the new registry held under a P2SH owner is approved by a co-present funding input, which this version does not build'
+      )
+    }
     const drops = options?.dropSubnames ?? []
     if (drops.length > 0 && options?.records === undefined) {
       throw new TxError(
@@ -652,7 +885,7 @@ export class Registrar {
       )
     }
 
-    const deed = await this.deedOf(name, options)
+    const deed = await this.deedAt(registry, name, options)
     // The same pair the covenant reads, so a save and a sale are told apart on the deed's own
     // state. A sale retires the card, so no `sub:` entry of it reaches the buyer's card.
     const sameOwner =
@@ -725,7 +958,12 @@ export class Registrar {
       readyMass,
       requiredFunding: 0n,
       signedInputs: plan.cardInputs,
+      ...this.signing,
     })
+    if (era === 'new') {
+      const limit = ceilingV2(this.v2.params, 'transfer', null, cards.mint !== undefined)
+      checkCeiling(assembled.tx, toHex(scriptPublicKeyOf(this.account.address, this.dotk)), limit, 'transfer')
+    }
 
     // The wallet signs every card input under the account's key, because `cardsHeld` lists only
     // cards naming this account's own (scheme, key) pair as spender.
@@ -772,9 +1010,17 @@ export class Registrar {
    * that half-lands, through {@link planActivate}.
    */
   async planRegistration(name: string, options?: RegisterOptions): Promise<RegistrationPlanned> {
+    const bare = this.dotk.normalize(name)
+    const p = await this.phase(options)
+    if (p.era === 'new') return this.planRegistrationV2(bare, options)
+    if (!p.splitOpen) {
+      throw new TxError(
+        `the old registry takes no new registration within ${SPLIT_STOP_DAA} DAA of its cutoff. ` +
+          'Register once the node proves the switchover to the new registry'
+      )
+    }
     const registry = this.dotk.protocol
     this.requireSigner()
-    const bare = this.dotk.normalize(name)
     const gap = this.confirmed(options?.gap ?? (await this.coveringGap(bare, options)), 'the covering gap')
     const owner = this.account
     const split = splitIntent(registry, gap, bare, owner.ownerType, owner.owner)
@@ -796,6 +1042,7 @@ export class Registrar {
       feerate,
       readyMass,
       requiredFunding: target,
+      ...this.signing,
     })
     const change = commit.changeIndex
     if (change < 0) {
@@ -830,6 +1077,7 @@ export class Registrar {
       feerate,
       readyMass,
       requiredFunding: activate.requiredFunding,
+      ...this.signing,
     })
 
     return {
@@ -876,37 +1124,50 @@ export class Registrar {
     // Read before anything is signed, so an option this method refuses costs no commit.
     const wait = options?.chainThroughMempool === true ? null : commitWait(options)
     const planned = await this.planRegistration(name, options)
+    const v2 = planned.salt !== undefined
+    if (v2 && !wait) {
+      throw new TxError(
+        'a register of the new registry spends its commit only once the commit is mined and aged, so it cannot chain through the mempool'
+      )
+    }
     // The wait refuses a plan of another account, so that check runs here too, before any signing.
-    if (wait) this.newbornOf(planned)
+    if (wait) this.awaited(planned)
     const commitTx = await this.signedTx(planned.commit)
     const revealTx = await this.signedTx(planned.reveal)
-    const change = revealTx.inputs.slice(1).map((input) => outpointKey(input.previousOutpoint))
+    const change = revealTx.inputs.slice(v2 ? 2 : 1).map((input) => outpointKey(input.previousOutpoint))
     for (const key of change) this.held.add(key)
     try {
       const commit = await this.send(commitTx, options)
-      const newborn = planned.reveal.assembled.tx.inputs[0]!.previousOutpoint
+      const newborn = planned.reveal.assembled.tx.inputs[v2 ? 1 : 0]!.previousOutpoint
       if (commit.toLowerCase() !== newborn.transactionId.toLowerCase()) {
         throw new TxError(
           `the node answered ${commit} for the commit of ${planned.name}, and its reveal spends ${newborn.transactionId}, ` +
-            `so this package did not send the reveal. Once the commit is mined, run planActivate('${planned.name}')`
+            `so this package did not send the reveal. Once the commit is mined, run ${activation(planned.name, planned.salt)}`
         )
       }
       if (wait) await this.untilMined(planned, wait, options)
-      return { commit, reveal: await this.sendReveal(planned.name, revealTx, options) }
+      return { commit, reveal: await this.sendReveal(planned.name, planned.salt, revealTx, options) }
     } finally {
       for (const key of change) this.held.delete(key)
     }
   }
 
   /** The reveal of {@link register}, whose refusal names the way back in. */
-  private async sendReveal(name: string, revealTx: Tx, options: NodeCallOptions | undefined): Promise<string> {
+  private async sendReveal(
+    name: string,
+    salt: string | undefined,
+    revealTx: Tx,
+    options: NodeCallOptions | undefined
+  ): Promise<string> {
     try {
       return await this.send(revealTx, options)
     } catch (cause) {
       if (options?.signal?.aborted) throw options.signal.reason
+      const after =
+        salt === undefined ? 'before anyone can evict it' : 'or take the stake back through planCommitRefund'
       throw new TxError(
         `${name} is committed but not revealed. The commit is sent and a node refused its reveal. ` +
-          `Run planActivate('${name}') to finish it from another coin, before anyone can evict it`,
+          `Run ${activation(name, salt)} to finish it from another coin, ${after}`,
         { cause }
       )
     }
@@ -925,6 +1186,30 @@ export class Registrar {
    */
   async waitForCommit(planned: RegistrationPlanned, options?: CommitWaitOptions): Promise<void> {
     return this.untilMined(planned, commitWait(options), options)
+  }
+
+  /**
+   * The output a registration's register waits on, and where the node lists it, refused unless the
+   * plan is this account's. On the old registry it is the PENDING deed. On the new one it is the
+   * commit, which the register can spend only `t_commit` DAA after the block that mined it.
+   */
+  private awaited(planned: RegistrationPlanned): { outpoint: Outpoint; address: string; aged: number } {
+    if (planned.salt === undefined) return { ...this.newbornOf(planned), aged: 0 }
+    const v2 = this.v2
+    const commitTx = planned.commit.assembled.tx
+    const outpoint = planned.reveal.assembled.tx.inputs[1]!.previousOutpoint
+    const spk = commitTx.outputs[0]?.scriptPublicKey.toLowerCase() ?? ''
+    const funder = toHex(this.funderSpk())
+    if (
+      outpoint.index !== 0 ||
+      outpoint.transactionId.toLowerCase() !== transactionId(commitTx) ||
+      !/^aa20[0-9a-f]{64}87$/.test(spk) ||
+      !commitTx.payload.toLowerCase().endsWith(funder)
+    ) {
+      throw new TxError(`that registration of ${planned.name} was not planned for ${this.account.address}`)
+    }
+    const address = encodeAddress(this.dotk.prefix, Version.ScriptHash, fromHex(spk.slice(4, 68)))
+    return { outpoint, address, aged: v2.params.t_commit }
   }
 
   /**
@@ -949,7 +1234,7 @@ export class Registrar {
     wait: { pollMs: number; timeoutMs: number },
     options: NodeCallOptions | undefined
   ): Promise<void> {
-    const { outpoint: newborn, address } = this.newbornOf(planned)
+    const { outpoint: newborn, address, aged } = this.awaited(planned)
     const deadline = Date.now() + wait.timeoutMs
     let failure: unknown
     for (;;) {
@@ -962,7 +1247,8 @@ export class Registrar {
           (signal) => this.node.utxosOf(address, signal ? { signal } : undefined),
           this.timeoutMs === null ? left : Math.min(this.timeoutMs, left)
         )
-        if (utxos.some((u) => sameOutpoint(u.outpoint, newborn))) return
+        const mined = utxos.find((u) => sameOutpoint(u.outpoint, newborn))
+        if (mined && (aged === 0 || (await this.virtualDaa(options)) >= Number(mined.blockDaaScore) + aged)) return
         failure = undefined
       } catch (e) {
         if (options?.signal?.aborted) throw options.signal.reason
@@ -1001,10 +1287,11 @@ export class Registrar {
    * node refused. The PENDING deed is found as every other fact here is, by deriving its address
    * and reading the chain.
    */
-  async planActivate(name: string, options?: NodeCallOptions): Promise<ActivationPlanned> {
+  async planActivate(name: string, options?: ActivateOptions): Promise<ActivationPlanned> {
+    const bare = this.dotk.normalize(name)
+    if ((await this.eraFor('activation', options)) === 'new') return this.planActivateV2(bare, options)
     const registry = this.dotk.protocol
     this.requireSigner()
-    const bare = this.dotk.normalize(name)
     const owner = this.account
     const { key, claim, address: at } = this.pendingDeedOf(bare)
     const utxos = await this.asked('node', options, (signal) => this.node.utxosOf(at, signal ? { signal } : undefined))
@@ -1036,6 +1323,7 @@ export class Registrar {
       feerate,
       readyMass,
       requiredFunding: activate.requiredFunding,
+      ...this.signing,
     })
     return {
       name: bare,
@@ -1063,9 +1351,12 @@ export class Registrar {
    * pass the pair itself.
    */
   async planRelease(name: string, options?: ReleaseOptions): Promise<ReleasePlanned> {
-    const registry = this.dotk.protocol
     this.requireSigner()
-    const deed = await this.deedOf(name, options)
+    if (options?.oldRegistry !== true && (await this.eraFor('release', options)) === 'new') {
+      return this.planReleaseV2(name, options)
+    }
+    const registry = this.dotk.protocol
+    const deed = await this.deedAt(registry, name, options)
     // Widened, so a pair passed from plain JavaScript under the API's own field names is refused
     // by name rather than failing inside this package.
     const given: { pred?: Gap | undefined; succ?: Gap | undefined } | undefined = options?.neighbours
@@ -1085,6 +1376,7 @@ export class Registrar {
       feerate,
       readyMass,
       requiredFunding: 0n,
+      ...this.signing,
     })
     return {
       name: deed.state.name,
@@ -1162,7 +1454,8 @@ export class Registrar {
     const at = this.dotk.protocol.gap.address(this.dotk.prefix, state).text
     const found = await this.asked('node', options, (signal) => this.node.utxosOf(at, signal ? { signal } : undefined))
     const utxo = found.find(
-      (u) => u.scriptPublicKey.toLowerCase() === spk && u.covenantId?.toLowerCase() === this.dotk.registryCovenantId
+      (u) =>
+        u.scriptPublicKey.toLowerCase() === spk && u.covenantId?.toLowerCase() === this.dotk.protocol.registryCovenantId
     )
     if (!utxo) {
       throw new TxError(`the node holds no ${what} gap at the bounds the API named, so a node refuses this`)
@@ -1216,6 +1509,302 @@ export class Registrar {
     }
   }
 
+  /**
+   * The commit and the register of a registration on the new registry. The register stands on
+   * the commit's change, so the two are judged together before either is signed. The commit
+   * hides the name behind a salted commitment, and the register reveals it once the commit aged
+   * `t_commit` DAA.
+   */
+  private async planRegistrationV2(bare: string, options: RegisterOptions | undefined): Promise<RegistrationPlanned> {
+    const v2 = this.v2
+    const salt = options?.salt === undefined ? randomSalt() : bytes32Of(options.salt, 'salt')
+    const reveal = this.revealOf(bare, salt, options?.records)
+    const gap = await this.coveringGapV2(bare, options?.covering, options)
+    const { feerate, readyMass } = await this.market(options)
+    const changeSpk = toHex(scriptPublicKeyOf(this.account.address, this.dotk))
+    const cost = ceilingV2(v2.params, 'register', bare, reveal.card !== null)
+    const buffer = (options?.buffer ?? DEFAULT_REGISTRATION_BUFFER) + fullBlockHeadroom(feerate, readyMass)
+    const commit = assemble(commitIntent(v2, reveal).base, {
+      funding: await this.spendable(options),
+      changeScriptPublicKey: changeSpk,
+      feerate,
+      readyMass,
+      requiredFunding: BigInt(v2.params.commit_stake) + cost + buffer,
+      ...this.signing,
+    })
+    if (commit.changeIndex < 0) {
+      throw new TxError('this commit leaves no change to fund the register from. Fund this wallet with a larger coin')
+    }
+    checkCeiling(commit.tx, changeSpk, ceilingV2(v2.params, 'commit', bare, false), 'commit')
+    const txid = transactionId(commit.tx)
+    const stake = { outpoint: { transactionId: txid, index: 0 }, amount: BigInt(v2.params.commit_stake) }
+    const register = this.registerOf(
+      reveal,
+      gap,
+      stake,
+      [
+        {
+          outpoint: { transactionId: txid, index: commit.changeIndex },
+          amount: commit.tx.outputs[commit.changeIndex]!.value,
+          scriptPublicKey: changeSpk,
+          scriptVersion: 0,
+          blockDaaScore: 0n,
+          isCoinbase: false,
+        },
+      ],
+      feerate,
+      readyMass
+    )
+    return {
+      name: bare,
+      deed: register.deed,
+      tier: register.tier,
+      fee: commit.fee + register.fee,
+      locked: BigInt(v2.params.bond) + BigInt(v2.params.gap_value),
+      commit: planned(commit, []),
+      reveal: register,
+      salt: toHex(salt),
+    }
+  }
+
+  /** What this account reveals at a register of the new registry. */
+  private revealOf(bare: string, salt: Uint8Array, records: Records | undefined): Reveal {
+    const owner = bytes32Of(this.account.owner, 'owner')
+    const card =
+      records === undefined ? null : cardMint(fromHex(this.dotk.keyOf(bare)), records, this.account.ownerType, owner)
+    return {
+      name: bare,
+      ownerType: this.account.ownerType,
+      owner: this.account.owner,
+      funderSpk: this.funderSpk(),
+      salt,
+      card,
+    }
+  }
+
+  /** The register of a commit, funded from `funding` and held to its payer limit. */
+  private registerOf(
+    reveal: Reveal,
+    gap: GapV2,
+    commit: { outpoint: Outpoint; amount: bigint },
+    funding: SpendableUtxo[],
+    feerate: number,
+    readyMass: bigint | null
+  ): ActivationPlanned {
+    const v2 = this.v2
+    const changeSpk = toHex(scriptPublicKeyOf(this.account.address, this.dotk))
+    const plan = registerIntent(v2, gap, commit, reveal)
+    const assembled = assemble(plan.base, {
+      funding,
+      changeScriptPublicKey: changeSpk,
+      feerate,
+      readyMass,
+      requiredFunding: 0n,
+      ...this.signing,
+    })
+    checkCeiling(
+      assembled.tx,
+      changeSpk,
+      ceilingV2(v2.params, 'register', reveal.name, reveal.card !== null),
+      'register'
+    )
+    return {
+      name: reveal.name,
+      deed: deedAddressOfState(v2, plan.deed),
+      tier: plan.tier,
+      fee: assembled.fee,
+      ...planned(assembled, []),
+    }
+  }
+
+  /** The register of a commit already on chain, rebuilt from its salt. */
+  private async planActivateV2(bare: string, options: ActivateOptions | undefined): Promise<ActivationPlanned> {
+    const v2 = this.v2
+    if (options?.salt === undefined) {
+      throw new TxError(
+        'a register of the new registry reveals the salt of its commit, so pass the `salt` the registration plan returned'
+      )
+    }
+    const reveal = this.revealOf(bare, bytes32Of(options.salt, 'salt'), options.records)
+    const state = commitStateOf(v2, reveal)
+    const commit = await this.heldCommit(state, options)
+    const gap = await this.coveringGapV2(bare, options.covering, options)
+    const funding = await this.spendable(options)
+    const { feerate, readyMass } = await this.market(options)
+    return this.registerOf(reveal, gap, commit, funding, feerate, readyMass)
+  }
+
+  /** The commit at a commit state's address, as the node holds it. */
+  private async heldCommit(state: Uint8Array, options: NodeCallOptions | undefined): Promise<SpendableUtxo> {
+    const v2 = this.v2
+    const spk = toHex(v2.commit.scriptPublicKey(state))
+    const at = v2.commit.address(this.dotk.prefix, state).text
+    const utxos = await this.asked('node', options, (signal) => this.node.utxosOf(at, signal ? { signal } : undefined))
+    const held = utxos.find(
+      (u) =>
+        u.scriptPublicKey.toLowerCase() === spk &&
+        u.amount === BigInt(v2.params.commit_stake) &&
+        !this.struck(u.outpoint)
+    )
+    if (!held) {
+      throw new TxError(
+        `the node holds no commit of ${this.account.address} for that commitment, so there is nothing to spend`
+      )
+    }
+    return this.confirmed(held, 'the commit')
+  }
+
+  /** The new registry's gap covering a free name, from the caller or the API, proved on the node. */
+  private async coveringGapV2(
+    bare: string,
+    given: GapOut | undefined,
+    options: NodeCallOptions | undefined
+  ): Promise<GapV2> {
+    let covering = given
+    if (!covering) {
+      const api = this.dotk.api
+      if (!api) {
+        throw new ConfigError(
+          'registering needs the gap covering the name, and a gap is found by its state rather than by the name. ' +
+            'Configure `api`, or pass `covering` yourself'
+        )
+      }
+      const answer = await api.key(this.dotk.keyOf(bare), options)
+      if (answer.kind !== 'free' || !answer.covering) {
+        throw new TxError(`${this.dotk.display(bare)} is not free, so there is no gap to split`)
+      }
+      covering = answer.covering
+    }
+    return this.provedGapV2(covering, 'covering', options)
+  }
+
+  /** One gap of the new registry, proved on the node under its covenant id at the gap value. */
+  private async provedGapV2(out: GapOut, what: string, options: NodeCallOptions | undefined): Promise<GapV2> {
+    const v2 = this.v2
+    const state = gapStateV2Of(out, what)
+    const bytes = encodeGapStateV2(state)
+    const spk = toHex(v2.gap.scriptPublicKey(bytes))
+    const at = v2.gap.address(this.dotk.prefix, bytes).text
+    const found = await this.asked('node', options, (signal) => this.node.utxosOf(at, signal ? { signal } : undefined))
+    const utxo = found.find(
+      (u) =>
+        u.scriptPublicKey.toLowerCase() === spk &&
+        u.covenantId?.toLowerCase() === v2.registryCovenantId &&
+        u.amount === BigInt(v2.params.gap_value)
+    )
+    if (!utxo) {
+      throw new TxError(
+        `the node holds no ${what} gap of the new registry at the state the API named, so a node refuses this`
+      )
+    }
+    return { state, utxo: this.confirmed(utxo, `the ${what} gap`) }
+  }
+
+  /** A release on the new registry: the exit merge of its deed and the two gaps flanking it. */
+  private async planReleaseV2(name: string, options: ReleaseOptions | undefined): Promise<ReleasePlanned> {
+    const v2 = this.v2
+    const deed = await this.deedAt(v2, name, options)
+    let bounds = options?.bounds
+    if (!bounds) {
+      const api = this.dotk.api
+      if (!api) {
+        throw new ConfigError(
+          'ending a registration needs the two gaps flanking the name, and a gap is found by its state rather than by the name. ' +
+            'Configure `api`, or pass `bounds` yourself'
+        )
+      }
+      bounds = (await api.key(deed.state.key, options)).neighbours
+      if (!bounds)
+        throw new TxError(`the API serves no flanking gaps for ${deed.state.key}, so there is no merge to build`)
+    }
+    const pred = await this.provedGapV2(bounds.predecessor, 'predecessor', options)
+    const succ = await this.provedGapV2(bounds.successor, 'successor', options)
+    const plan = releaseIntentV2(v2, deed, pred, succ)
+    const changeSpk = toHex(scriptPublicKeyOf(this.account.address, this.dotk))
+    const { feerate, readyMass } = await this.market(options)
+    const assembled = assemble(plan.base, {
+      funding: await this.spendable(options),
+      changeScriptPublicKey: changeSpk,
+      feerate,
+      readyMass,
+      requiredFunding: 0n,
+      ...this.signing,
+    })
+    checkCeiling(assembled.tx, changeSpk, ceilingV2(v2.params, 'release', null, false), 'release')
+    return {
+      name: deed.state.name,
+      fromDeed: deedAddressOfState(v2, deed.state),
+      fee: assembled.fee,
+      returned: plan.released - assembled.fee,
+      ...planned(assembled, plan.ownerSigInputs),
+    }
+  }
+
+  /**
+   * Cost and shape of refunding a commit of the new registry: the commit and one coin of this
+   * account, back to this account less a fee of at most `refund_fee`. This is the one build that
+   * a network with a new registry takes in every phase.
+   *
+   * Without `commitment` this refunds the oldest commit that the API lists for this account. The
+   * node proves the commit either way, because the commit's address commits to the commitment,
+   * this account's script and the new registry.
+   */
+  async planCommitRefund(options?: RefundOptions): Promise<RefundPlanned> {
+    const v2 = this.v2
+    const funderSpk = this.funderSpk()
+    let commitmentHex = options?.commitment
+    if (commitmentHex === undefined) {
+      const api = this.dotk.api
+      if (!api) throw new ConfigError('finding a commit needs an `api`. Configure one, or pass `commitment`')
+      const funder = toHex(funderSpk)
+      const listed = (await api.commits(this.account.address, options)).commits
+        .filter((c) => c.funderSpk.toLowerCase() === funder)
+        .sort((a, b) => a.acceptedDaa - b.acceptedDaa)
+      if (listed.length === 0) throw new TxError(`the API lists no commit that ${this.account.address} funded`)
+      commitmentHex = listed[0]!.commitment
+    }
+    const commitment = bytes32Of(commitmentHex, 'commitment')
+    const state = encodeCommitState({
+      commitment,
+      funder: funderHash(funderSpk),
+      registry: fromHex(v2.registryCovenantId),
+    })
+    const commit = await this.heldCommit(state, options)
+    const coins = (await this.spendable(options)).sort((a, b) =>
+      a.amount < b.amount ? 1 : a.amount > b.amount ? -1 : 0
+    )
+    const coin = coins[0]
+    if (!coin)
+      throw new TxError('a refund spends one coin of this account beside the commit, and this account holds none')
+    const { feerate, readyMass } = await this.market(options)
+    const cap = BigInt(v2.params.refund_fee)
+    const build = (fee: bigint) =>
+      refundTx(v2, commit, toHex(commitment), funderSpk, coin, fee, this.funder.fundingComputeBudget)
+    let fee = 0n
+    let tx = build(fee)
+    for (let pass = 0; pass < 64; pass++) {
+      const need = requiredFee(measuredClone(tx, [1], this.funder.fundingSigLen), feerate, readyMass)
+      const next = need < cap ? need : cap
+      if (next <= fee) break
+      fee = next
+      tx = build(fee)
+    }
+    const mass = massesOf(measuredClone(tx, [1], this.funder.fundingSigLen))
+    if (relayMinimumFee(mass.fee) > fee) {
+      throw new TxError(
+        `this refund needs ${relayMinimumFee(mass.fee)} sompi to relay, over the ${cap} sompi a refund can pay`
+      )
+    }
+    checkCeiling(tx, toHex(funderSpk.slice(2)), ceilingV2(v2.params, 'refund', null, false), 'refund')
+    const assembled: Assembled = { tx, fee, mass, fundingInputs: [1], changeIndex: -1 }
+    return { commitment: toHex(commitment), fee, returned: commit.amount - fee, ...planned(assembled, []) }
+  }
+
+  /** Plan a commit refund and submit it. */
+  async refund(options?: RefundOptions): Promise<string> {
+    return this.submit(await this.planCommitRefund(options), options)
+  }
+
   /** Sign a plan with the configured wallet and submit it. Answers the transaction id. */
   async submit(planned: Planned, options?: NodeCallOptions): Promise<string> {
     return this.send(await this.signedTx(planned), options)
@@ -1227,10 +1816,14 @@ export class Registrar {
    */
   private async signedTx(planned: Planned): Promise<Tx> {
     const signed = await this.signer.sign(planned.request)
-    return applySignatures(planned.assembled.tx, signed, planned.assembled.fundingInputs, planned.ownerSigInputs, {
-      ownerType: this.account.ownerType,
-      owner: this.account.owner,
-    })
+    return applySignatures(
+      planned.assembled.tx,
+      signed,
+      planned.assembled.fundingInputs,
+      planned.ownerSigInputs,
+      { ownerType: this.account.ownerType, owner: this.account.owner },
+      { fundingRedeem: this.funder.redeem }
+    )
   }
 
   /**
@@ -1282,6 +1875,42 @@ export class Registrar {
   /** Reclaim the cards this account left behind: plan, sign and send. */
   async sweep(name?: string, options?: NodeCallOptions): Promise<string> {
     return this.submit(await this.planSweep(name, options), options)
+  }
+}
+
+/** The request, the assembly and the owner seats of a plan. */
+function planned(assembled: Assembled, ownerSigInputs: number[]): Planned {
+  return {
+    request: { txJson: toSafeJson(assembled.tx), fundingInputs: assembled.fundingInputs, ownerSigInputs },
+    assembled,
+    ownerSigInputs,
+  }
+}
+
+/** The call that finishes a registration whose first half landed alone. */
+function activation(name: string, salt: string | undefined): string {
+  return salt === undefined ? `planActivate('${name}')` : `planActivate('${name}', { salt: '${salt}' })`
+}
+
+/** A random 32-byte salt that is not zero. */
+function randomSalt(): Uint8Array {
+  for (;;) {
+    const salt = crypto.getRandomValues(new Uint8Array(32))
+    if (salt.some((b) => b !== 0)) return salt
+  }
+}
+
+/** A gap of the new registry as the API serves it, refused without its migration fields. */
+function gapStateV2Of(out: GapOut, what: string): GapStateV2 {
+  if (out.root === undefined || out.count === undefined || out.next === undefined) {
+    throw new TxError(`the ${what} gap carries no migration fields, so it is not a gap of the new registry`)
+  }
+  return {
+    lo: bytes32Of(out.lo, `${what} gap lo`),
+    hi: bytes32Of(out.hi, `${what} gap hi`),
+    root: bytes32Of(out.root, `${what} gap root`),
+    count: out.count,
+    next: out.next,
   }
 }
 

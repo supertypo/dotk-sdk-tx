@@ -42,8 +42,8 @@ export interface TxWasmUtxoEntryReference extends ReadWasmEntry {
 /** The calls a transfer makes, as the wasm SDK's `RpcClient` declares them. */
 export interface TxWasmRpcClient extends ReadWasmClient {
   getUtxosByAddresses(request: { addresses: string[] }): Promise<{ entries: TxWasmUtxoEntryReference[] }>
-  /** Only reached when a caller gives `txNodeOverWasm` a network to confirm. */
-  getServerInfo?(): Promise<{ networkId?: string }>
+  /** Reached to confirm a network and to read the virtual DAA score. */
+  getServerInfo?(): Promise<{ networkId?: string; virtualDaaScore?: bigint | number | string }>
   getFeeEstimate(request: Record<string, never>): Promise<{ estimate?: FeeEstimate }>
   /** Experimental in the node. A client without it prices on fee mass. */
   getFeeEstimateExperimental?(request: { verbose: boolean }): Promise<FeeEstimateExperimental | undefined>
@@ -51,6 +51,14 @@ export interface TxWasmRpcClient extends ReadWasmClient {
     transaction: unknown
     allowOrphan?: boolean
   }): Promise<{ transactionId?: string | undefined } | null | undefined>
+}
+
+/** The virtual DAA score of a server info answer, refused when the answer lacks it. */
+function virtualDaaOf(info: { virtualDaaScore?: unknown } | null | undefined): bigint {
+  const daa = info?.virtualDaaScore
+  if (typeof daa !== 'bigint' && typeof daa !== 'number' && typeof daa !== 'string')
+    throw new TxError('the node answered its server info without a virtual DAA score')
+  return BigInt(daa)
 }
 
 /** `IFeeEstimate`. The priority bucket is the fallback, because a node always has one. */
@@ -125,6 +133,13 @@ export function txNodeOverWasm(client: TxWasmRpcClient | (() => TxWasmRpcClient)
     async feerate(options) {
       await guard(options)
       return feerateOf((await rpc().getFeeEstimate({})).estimate)
+    },
+
+    async daaScore(options) {
+      await guard(options)
+      const live = rpc()
+      if (!live.getServerInfo) throw new TxError('this client cannot report the virtual DAA score')
+      return virtualDaaOf(await live.getServerInfo())
     },
 
     async readyMass(options) {
@@ -218,6 +233,11 @@ export function txNodeOverWrpc(call: WrpcCall, network?: string): TxNode {
       await guard(options)
       const answer = (await call('getFeeEstimate', {}, options)) as { estimate?: FeeEstimate }
       return feerateOf(answer.estimate)
+    },
+
+    async daaScore(options) {
+      await guard(options)
+      return virtualDaaOf((await call('getServerInfo', {}, options)) as { virtualDaaScore?: unknown })
     },
 
     async readyMass(options) {

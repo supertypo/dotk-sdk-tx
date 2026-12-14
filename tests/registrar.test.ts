@@ -56,7 +56,7 @@ import { SIGHASH_ALL, patchPlaceholder } from '../src/sign.js'
 import { deedAddressOfState } from '../src/transfer.js'
 import type { Tx } from '../src/tx.js'
 
-const dotk = new Dotk({ api: null, network: 'testnet-10' })
+const dotk = new Dotk({ genesisV2: null, api: null, network: 'testnet-10' })
 const registry = dotk.protocol
 
 const ownerKey = schnorr.utils.randomSecretKey()
@@ -614,7 +614,7 @@ describe('cards', () => {
       }
       return new Response('nope', { status: 404 })
     }
-    return new Dotk({ api: 'http://x', fetch: fetchFn, network: 'testnet-10' })
+    return new Dotk({ genesisV2: null, api: 'http://x', fetch: fetchFn, network: 'testnet-10' })
   }
 
   /**
@@ -1115,7 +1115,7 @@ describe('cards', () => {
         return new Response('boom', { status: 500 })
       }
       const sick = new Registrar({
-        dotk: new Dotk({ api: 'http://x', fetch: failing, network: 'testnet-10' }),
+        dotk: new Dotk({ genesisV2: null, api: 'http://x', fetch: failing, network: 'testnet-10' }),
         node: fakeNode(),
         signer: new LocalSigner(),
         account,
@@ -1182,7 +1182,7 @@ describe('cards', () => {
         throw new DOMException('aborted', 'AbortError')
       }
       const registrar = new Registrar({
-        dotk: new Dotk({ api: 'http://x', fetch: cancelingApi, network: 'testnet-10' }),
+        dotk: new Dotk({ genesisV2: null, api: 'http://x', fetch: cancelingApi, network: 'testnet-10' }),
         node: fakeNode(),
         signer: new LocalSigner(),
         account,
@@ -1376,7 +1376,7 @@ describe('the gap probes behind planRelease and planRegistration', () => {
         { status: 200, headers: { 'content-type': 'application/json' } }
       )
     }
-    return new Dotk({ api: 'http://x', fetch: fetchFn, network: 'testnet-10' })
+    return new Dotk({ genesisV2: null, api: 'http://x', fetch: fetchFn, network: 'testnet-10' })
   }
 
   /** A node that answers for the deed and the account, and behaves like `gap` at a gap address. */

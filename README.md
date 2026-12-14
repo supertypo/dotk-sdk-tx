@@ -64,6 +64,9 @@ For a registration, which is two transactions, pass `plan.commit` to `submit`, c
 | `submit(planned)`                               | sign and send a plan, and answer the transaction id                                                                                        |
 | `resync()`                                      | forget the coins of submissions whose outcome was unknown, once the node settled                                                           |
 | `deedOf(name)`                                  | the deed UTXO a name's owner holds, proven on the node. Refused while a transaction this registrar sent that spends it awaits confirmation |
+| `phase()`                                       | which registry this registrar builds on now, from the node's DAA score and its proof of the switchover                                     |
+| `proveSwitchover()`                             | ask the node to prove the switchover to the new registry, and keep the answer once it is yes                                               |
+| `planCommitRefund()` / `refund()`               | take back the stake of a commit of the new registry that no register spent                                                                 |
 
 Every call takes a final `{ signal }`, and every plan carries a `fee`. Every plan but the
 registration's carries a `request` that you can hand a wallet directly. The registration carries
@@ -154,6 +157,64 @@ in the name yields them. A node can therefore make sure that a pair is right, bu
 find one. `planRelease` takes the pair from the API and proves each gap against the node before it
 builds. A client with no API must pass `{ neighbours }` itself. This package tells such a client
 so, and does not guess.
+
+## The switchover to a new registry
+
+A network can carry two registries: the old one and a new one that takes over from it. Each one
+has its own covenant id, templates and addresses. `@dotk/sdk` bundles both, and `dotk.protocolV2`
+is the new one or `null`. One version of this package builds on both, so an integration keeps
+working across the switchover with no change.
+
+On a network with one registry, every build goes to it and this section does not apply. Mainnet
+is such a network in this version.
+
+On a network with two, every plan first asks the node for its virtual DAA score, so a node client
+must implement `daaScore()`. `phase()` answers the result:
+
+| `era`    | When                                                                      | What builds                                    |
+| -------- | ------------------------------------------------------------------------- | ---------------------------------------------- |
+| `old`    | before `cutoff_daa - OLD_STOP_DAA`                                        | the old registry. A registration stops earlier |
+| `frozen` | from there until the node proves the switchover                           | only the recovery set below                    |
+| `new`    | once the node proved the switchover to this registrar, for its whole life | the new registry                               |
+
+A registration on the old registry stops at `cutoff_daa - SPLIT_STOP_DAA`, because a PENDING deed
+needs time to activate before the cutoff.
+
+The node proves the switchover, and the API only names what to prove. From `open_daa`, a plan asks
+the API for the top gap of the new registry. The node must hold that exact state under the new
+registry's covenant id, at the gap value. The state must also pass the switchover rule: the gap
+ends at the last key, its migration root is set, every leaf of the migration list migrated, and
+the DAA score reached `open_daa`. A gap's address commits to its whole state, so the node finds
+nothing for a state the chain does not hold. Without an API, call `proveSwitchover({ top })` with
+the top gap yourself.
+
+The recovery set builds in every era:
+
+- `planSweep` reclaims cards.
+- `planRelease(name, { oldRegistry: true })` releases a deed of the old registry. After the
+  switchover the API answers for the new registry only, so pass `neighbours` with it.
+- `planCommitRefund` takes back the stake of a commit of the new registry. The commit covenant
+  holds its fee to `refund_fee`.
+
+On the new registry, a registration is a commit and a register. The commit locks `commit_stake`
+behind a salted commitment to the name, the owner, this account's script and the card. The
+register reveals all of it, splits the gap and mints the deed. It spends the commit only
+`t_commit` DAA after the block that mined it, so `register` waits for that too. It cannot chain
+through the mempool.
+
+`planRegistration` returns `plan.salt`. Keep it until the register confirms. If the register does
+not land, `planActivate(name, { salt })` rebuilds it from the commit on the node, and the records
+must be the same records. `{ records }` mints a card beside the deed, which the owner sweeps.
+
+Every build on the new registry is held to a payer limit before it is signed. A commit takes the
+stake. A register takes the tier, the bond, a gap value and the card, less the stake. A transfer
+takes the card it mints, and a release and a refund take nothing. The network fee comes on top,
+within `MAX_FEE_SOMPI`.
+
+An account can be a schnorr multisig: set `account.redeemScript` and use its P2SH address. The fee
+is measured on the multisig's signature script, and this package makes sure that every signature in it is valid.
+Such an account commits, registers and refunds. It cannot authorize a deed it owns, so it does not
+transfer or release one.
 
 ## Records
 
@@ -314,7 +375,8 @@ will not answer it.
 
 To write your own node client instead, implement three methods. Add the optional
 `readyMass()` to price by the node's ready mempool mass, as the fee rules above describe. Without
-it, the fee is the feerate on the fee mass.
+it, the fee is the feerate on the fee mass. Add `daaScore()`, the virtual DAA score, on a network
+with a new registry. This package refuses to build there without it.
 
 ```ts
 interface TxNode {
@@ -322,6 +384,7 @@ interface TxNode {
   feerate(): Promise<number>
   submit(tx: Tx): Promise<string>
   readyMass?(): Promise<bigint | null>
+  daaScore?(): Promise<bigint>
 }
 ```
 
@@ -485,6 +548,12 @@ A registration is replayed as the pair it is, with each half built on the other.
 the signature scripts, the outputs, what each half must be funded by and what each one costs.
 Alongside them come the fee table, the rejection taxonomy, KIP-9's storage mass and the script an
 address pays to.
+
+The new registry has a corpus of its own. It replays the signature script of every entrypoint,
+every transaction shape, the payer limit of each kind and the multisig signature script. A
+transaction shape covers a commit from a key and from a multisig, a register with a card and
+without one, a refund, a transfer and a release. No API serves the new registry yet, so its reads
+are tested against fakes only.
 
 There is no second implementation of the covenant rules here. There is only a second
 implementation of the encoding. The tests exist so the two can only agree or fail.

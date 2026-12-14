@@ -79,6 +79,14 @@ export interface AssembleOptions {
    * change. An input with no placeholder is refused, a written signature included.
    */
   signedInputs?: number[] | undefined
+  /**
+   * The length of each funding input's signature script once signed. It defaults to
+   * {@link FUNDING_SIG_SCRIPT_LEN}, one key's signature. A multisig funder's script is longer,
+   * and the fee is measured on it.
+   */
+  fundingSigLen?: number | undefined
+  /** The compute budget each funding input declares. It defaults to {@link FUNDING_COMPUTE_BUDGET}. */
+  fundingComputeBudget?: number | undefined
 }
 
 export interface Assembled {
@@ -111,12 +119,12 @@ export function selectFunding(utxos: SpendableUtxo[], needed: bigint): Spendable
   return picked
 }
 
-function fundingInput(utxo: SpendableUtxo, signatureScript: string): TxInput {
+function fundingInput(utxo: SpendableUtxo, signatureScript: string, computeBudget = FUNDING_COMPUTE_BUDGET): TxInput {
   return {
     previousOutpoint: utxo.outpoint,
     signatureScript,
     sequence: 0n,
-    computeBudget: FUNDING_COMPUTE_BUDGET,
+    computeBudget,
     utxo: utxoEntryOf(utxo),
   }
 }
@@ -135,8 +143,12 @@ function seedFee(base: Tx, options: AssembleOptions): bigint {
     blockDaaScore: 0n,
     isCoinbase: false,
   }
-  const probe: Tx = { ...base, inputs: [...base.inputs, fundingInput(stand, '')] }
-  return requiredFee(measuredClone(probe, [base.inputs.length]), options.feerate, options.readyMass)
+  const probe: Tx = { ...base, inputs: [...base.inputs, fundingInput(stand, '', options.fundingComputeBudget)] }
+  return requiredFee(
+    measuredClone(probe, [base.inputs.length], options.fundingSigLen),
+    options.feerate,
+    options.readyMass
+  )
 }
 
 /**
@@ -144,8 +156,8 @@ function seedFee(base: Tx, options: AssembleOptions): bigint {
  * will be a canonical 66-byte push, and standing one in before the wallet signs is what makes
  * the mass, and therefore the fee, the final one.
  */
-export function measuredClone(tx: Tx, fundingInputs: number[]): Tx {
-  const placeholder = '00'.repeat(FUNDING_SIG_SCRIPT_LEN)
+export function measuredClone(tx: Tx, fundingInputs: number[], sigLen: number = FUNDING_SIG_SCRIPT_LEN): Tx {
+  const placeholder = '00'.repeat(sigLen)
   const funding = new Set(fundingInputs)
   return { ...tx, inputs: tx.inputs.map((i, at) => (funding.has(at) ? { ...i, signatureScript: placeholder } : i)) }
 }
@@ -170,7 +182,7 @@ export function build(base: Tx, picked: SpendableUtxo[], options: AssembleOption
 
   const tx: Tx = {
     ...base,
-    inputs: [...base.inputs, ...picked.map((u) => fundingInput(u, ''))],
+    inputs: [...base.inputs, ...picked.map((u) => fundingInput(u, '', options.fundingComputeBudget))],
     outputs: [...base.outputs],
   }
   const fundingInputs = picked.map((_, at) => base.inputs.length + at)
@@ -195,10 +207,10 @@ export function build(base: Tx, picked: SpendableUtxo[], options: AssembleOption
     // Above the floor, the other outputs can still leave too little of the storage cap for
     // this one. Change that overruns it goes to fee, as change under the floor does, rather
     // than refusing the transaction.
-    const overrun = massOverrun(measuredClone(tx, fundingInputs))
+    const overrun = massOverrun(measuredClone(tx, fundingInputs, options.fundingSigLen))
     if (overrun?.dimension === 'storage' && change <= FOLD_CEILING_SOMPI) {
       const without = { ...tx, outputs: tx.outputs.slice(0, -1) }
-      if (massOverrun(measuredClone(without, fundingInputs))?.dimension !== 'storage') {
+      if (massOverrun(measuredClone(without, fundingInputs, options.fundingSigLen))?.dimension !== 'storage') {
         tx.outputs.pop()
         changeIndex = -1
         paid = totalIn - totalOut
@@ -213,7 +225,13 @@ export function build(base: Tx, picked: SpendableUtxo[], options: AssembleOption
   if (changeIndex >= 0 && fundingInputs.length === 0 && (options.signedInputs?.length ?? 0) === 0) {
     throw new TxError('refusing to build a change output that no input signs')
   }
-  return { tx, fee: paid, mass: massesOf(measuredClone(tx, fundingInputs)), fundingInputs, changeIndex }
+  return {
+    tx,
+    fee: paid,
+    mass: massesOf(measuredClone(tx, fundingInputs, options.fundingSigLen)),
+    fundingInputs,
+    changeIndex,
+  }
 }
 
 /**
@@ -286,7 +304,11 @@ export function assemble(base: Tx, options: AssembleOptions): Assembled {
       }
       const change = assembled.changeIndex >= 0 ? assembled.tx.outputs[assembled.changeIndex]!.value : 0n
       remainder = assembled.fee + change
-      const next = requiredFee(measuredClone(assembled.tx, assembled.fundingInputs), options.feerate, options.readyMass)
+      const next = requiredFee(
+        measuredClone(assembled.tx, assembled.fundingInputs, options.fundingSigLen),
+        options.feerate,
+        options.readyMass
+      )
       if (leastNext === undefined || next < leastNext) leastNext = next
       const covers = assembled.fee >= next && assembled.fee - next <= OVERPAY_CEILING_SOMPI
       if (covers && (cheapest === undefined || assembled.fee < cheapest.fee)) cheapest = assembled
@@ -301,7 +323,7 @@ export function assemble(base: Tx, options: AssembleOptions): Assembled {
     }
     // Measured on the settled transaction and never on a pass inside the loop. The first pass
     // carries the whole funding as change, so refusing on one refuses fundings that converge.
-    const overrun = massOverrun(measuredClone(cheapest.tx, cheapest.fundingInputs))
+    const overrun = massOverrun(measuredClone(cheapest.tx, cheapest.fundingInputs, options.fundingSigLen))
     if (overrun) throw new MassCeilingError(overrun.dimension, overrun.mass, overrun.cap)
     return cheapest
   }

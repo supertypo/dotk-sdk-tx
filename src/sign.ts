@@ -8,7 +8,9 @@ import { bytes32Of, bytesOf } from './hex.js'
 import { FUNDING_SIG_SCRIPT_LEN } from './assemble.js'
 import { SIG_LEN } from './transfer.js'
 import { ecdsaSighash, schnorrSighash } from './sighash.js'
-import { keyOfScript, pushesOf } from './script.js'
+import { keyOfScript, p2shScript, pushesOf } from './script.js'
+import { acceptMultisigSigScript, multisigKeys } from './v2.js'
+import { blake2b256 } from '@dotk/sdk'
 import { parseSignedBody, scriptHex, type Tx } from './tx.js'
 
 /** The only sighash type this package ever builds under. */
@@ -155,6 +157,32 @@ export function patchPlaceholder(script: Uint8Array, sig: Uint8Array): Uint8Arra
   return patched
 }
 
+/**
+ * Verify the signatures of a multisig funding input. Each signature must verify against a key
+ * after the key of the signature before it, as the script engine walks them.
+ */
+export function verifyMultisigFunding(tx: Tx, inputIndex: number, sigs: Uint8Array[], keys: Uint8Array[]): void {
+  const digest = schnorrSighash(tx, inputIndex)
+  let next = 0
+  for (const sig of sigs) {
+    const raw = sig.slice(0, 64)
+    while (next < keys.length && !schnorr.verify(raw, digest, keys[next]!)) next++
+    if (next === keys.length) {
+      throw new SigningError(`a signature for multisig funding input ${inputIndex} is not valid for this transaction`)
+    }
+    next++
+  }
+}
+
+/** What else {@link applySignatures} takes. */
+export interface SignatureOptions {
+  /**
+   * The redeem script of a schnorr multisig account. A funding input that pays from its address
+   * takes the multisig's canonical signature script, and every signature in it is verified.
+   */
+  fundingRedeem?: Uint8Array | undefined
+}
+
 /** The owner an account's deeds are held under, as the pair a deed stores. */
 export interface OwnerRecord {
   ownerType: number
@@ -175,8 +203,12 @@ export function applySignatures(
    * The account whose seats the wallet signs. It is required, because this package verifies a
    * signature against it.
    */
-  owner: OwnerRecord
+  owner: OwnerRecord,
+  options: SignatureOptions = {}
 ): Tx {
+  const redeem = options.fundingRedeem
+  const multisigSpk = redeem ? toHex(p2shScript(blake2b256(redeem))) : null
+  const multisig = redeem ? multisigKeys(redeem) : null
   const body = parseSignedBody(signedJson)
   if (body.inputs.length !== tx.inputs.length) {
     throw new SigningError(
@@ -227,6 +259,16 @@ export function applySignatures(
         ...input,
         signatureScript: toHex(patchPlaceholder(bytesOf(input.signatureScript, 'signature script'), sig)),
       }
+    }
+    if (funding.has(at) && multisig && input.utxo.scriptPublicKey.toLowerCase() === multisigSpk) {
+      let sigs: Uint8Array[]
+      try {
+        sigs = acceptMultisigSigScript(returned, redeem!)
+      } catch (e) {
+        throw new SigningError(`funding input ${at}: ${e instanceof Error ? e.message : String(e)}`, { cause: e })
+      }
+      verifyMultisigFunding(tx, at, sigs, multisig.keys)
+      return { ...input, signatureScript: toHex(returned) }
     }
     if (funding.has(at)) {
       const script = acceptFundingSigScript(returned)
