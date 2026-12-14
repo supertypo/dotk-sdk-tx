@@ -81,6 +81,7 @@ export {
   multisigKeys,
   multisigSigLen,
   proveSwitchover,
+  refundAtFeerate,
   refundTx,
   registerIntent,
   releaseIntentV2,

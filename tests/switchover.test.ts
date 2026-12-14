@@ -238,18 +238,33 @@ describe('the switchover proof', () => {
     expect(await behind.registrar.proveSwitchover({ top: outOf(unmigrated) })).toBe(false)
   })
 
-  it('refuses a top gap that carries another covenant id or value', async () => {
+  // Anyone can pay to the top gap's address, so a coin there proves nothing and blocks nothing.
+  it('ignores what is not the gap at the top gap address', async () => {
     const { registrar, node } = setup(OPEN)
     const bytes = encodeGapStateV2(TOP)
+    const at = v2.gap.address(dotk.prefix, bytes).text
+    const spk = toHex(v2.gap.scriptPublicKey(bytes))
+    const gapValue = BigInt(v2.params.gap_value)
+    node.put(at, utxo({ amount: gapValue + 1n, scriptPublicKey: spk, covenantId: v2.registryCovenantId }))
+    node.put(at, utxo({ amount: gapValue, scriptPublicKey: spk, covenantId: 'ff'.repeat(32) }))
+    node.put(at, utxo({ amount: gapValue, scriptPublicKey: spk }))
+    expect(await registrar.proveSwitchover({ top: outOf(TOP) })).toBe(false)
+    node.gap(TOP)
+    expect(await registrar.proveSwitchover({ top: outOf(TOP) })).toBe(true)
+  })
+
+  it('refuses an answer about another address', async () => {
+    const { registrar, node } = setup(OPEN)
+    const at = v2.gap.address(dotk.prefix, encodeGapStateV2(TOP)).text
     node.put(
-      v2.gap.address(dotk.prefix, bytes).text,
+      at,
       utxo({
-        amount: BigInt(v2.params.gap_value) + 1n,
-        scriptPublicKey: toHex(v2.gap.scriptPublicKey(bytes)),
+        amount: BigInt(v2.params.gap_value),
+        scriptPublicKey: '20' + '00'.repeat(32) + 'ac',
         covenantId: v2.registryCovenantId,
       })
     )
-    await expect(registrar.proveSwitchover({ top: outOf(TOP) })).rejects.toThrow(/gap's value/)
+    await expect(registrar.proveSwitchover({ top: outOf(TOP) })).rejects.toThrow(/another address/)
   })
 
   it('keeps the latch once the node proved it', async () => {
@@ -307,6 +322,15 @@ const revealOf = (): Reveal => ({
 })
 
 describe('a registration on the new registry', () => {
+  it('refuses a wallet that cannot authorize the deed it would mint', async () => {
+    const signer = new MapSigner()
+    signer.supportsOwnerScheme = () => false
+    const { registrar, node } = setup(OPEN + 10, signer)
+    node.gap(TOP)
+    expect(await registrar.proveSwitchover({ top: outOf(TOP) })).toBe(true)
+    await expect(registrar.planRegistration(NAME, { covering: outOf(TOP) })).rejects.toThrow(/cannot authorize/)
+  })
+
   it('commits, and registers on the commit change', async () => {
     const { registrar } = await switchedOver()
     const plan = await registrar.planRegistration(NAME, { covering: outOf(TOP), salt: SALT })

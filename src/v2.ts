@@ -11,6 +11,7 @@ import {
   OwnerType,
   cardHash,
   cardScriptPublicKey,
+  checkPayload,
   commitment,
   concat,
   encodeActiveDeedState,
@@ -32,8 +33,9 @@ import {
   toHex,
 } from '@dotk/sdk'
 import { entrySigScript } from './abi.js'
-import { MAX_FEE_SOMPI } from './assemble.js'
+import { MAX_FEE_SOMPI, measuredClone } from './assemble.js'
 import { TxError } from './errors.js'
+import { type Masses, massesOf, relayMinimumFee, requiredFee } from './mass.js'
 import { bytes32Of } from './hex.js'
 import type { SpendableUtxo } from './ports.js'
 import { SIG_LEN, Script, pushesOf } from './script.js'
@@ -121,6 +123,11 @@ export function checkReveal(reveal: Reveal): void {
   if (reveal.ownerType === OwnerType.CovenantId) throw new TxError('a registration never mints a covenant-id owner')
   const owner = bytes32Of(reveal.owner, 'owner')
   if (owner.every((b) => b === 0)) throw new TxError('the owner is zero, and nothing can spend a deed under it')
+  try {
+    checkPayload(reveal.ownerType, owner)
+  } catch (e) {
+    throw new TxError(`the owner is no key a wallet can sign for: ${e instanceof Error ? e.message : String(e)}`)
+  }
   if (reveal.salt.length !== 32 || equal(reveal.salt, ZERO32)) throw new TxError('the salt is 32 bytes and not zero')
   bareFunder(reveal.funderSpk)
   if (reveal.funderSpk.length > 75) throw new TxError('the funder script is too long for a commit payload')
@@ -409,17 +416,65 @@ export function ceilingV2(params: RegistryV2['params'], kind: string, name: stri
   }
 }
 
+/**
+ * The refund at the fee that its mass needs at `feerate`, at most `refund_fee`. The funder's coin
+ * is input 1, measured with a signature script of `sigLen` bytes. Refuses a refund whose relay
+ * floor is over the cap.
+ */
+export function refundAtFeerate(
+  registry: RegistryV2,
+  commit: CommitUtxo,
+  commitmentHex: string,
+  funderSpk: Uint8Array,
+  coin: SpendableUtxo,
+  feerate: number,
+  readyMass: bigint | null,
+  funding: { sigLen: number; computeBudget: number }
+): { tx: Tx; fee: bigint; mass: Masses } {
+  const cap = BigInt(registry.params.refund_fee)
+  const build = (fee: bigint) => refundTx(registry, commit, commitmentHex, funderSpk, coin, fee, funding.computeBudget)
+  let fee = 0n
+  let tx = build(fee)
+  for (let pass = 0; pass < 64; pass++) {
+    const need = requiredFee(measuredClone(tx, [1], funding.sigLen), feerate, readyMass)
+    const next = need < cap ? need : cap
+    if (next <= fee) break
+    fee = next
+    tx = build(fee)
+  }
+  const mass = massesOf(measuredClone(tx, [1], funding.sigLen))
+  if (relayMinimumFee(mass.fee) > fee)
+    throw new TxError(
+      `this refund needs ${relayMinimumFee(mass.fee)} sompi to relay, over the ${cap} sompi a refund can pay`
+    )
+  return { tx, fee, mass }
+}
+
 /** Whether a payer that puts in `paid` and gets `back` pays at most `limit` and a fee of `fee`. */
 export function withinCeiling(paid: bigint, back: bigint, fee: bigint, limit: bigint): boolean {
   const taken = paid > back ? paid - back : 0n
   return fee <= MAX_FEE_SOMPI && taken <= limit + fee
 }
 
-/** Refuse a transaction that takes more from `payerSpk` than `limit` and its network fee. */
-export function checkCeiling(tx: Tx, payerSpk: string, limit: bigint, kind: string): void {
+/**
+ * Refuse a transaction that takes more from `payerSpk` than `limit` and its network fee. Every
+ * input at `fundingInputs` must pay from `payerSpk`, so no other account funds what the payer is
+ * held to.
+ */
+export function checkCeiling(
+  tx: Tx,
+  payerSpk: string,
+  limit: bigint,
+  kind: string,
+  fundingInputs: readonly number[] = []
+): void {
   const spk = payerSpk.toLowerCase()
+  for (const at of fundingInputs) {
+    if (tx.inputs[at]?.utxo.scriptPublicKey.toLowerCase() !== spk)
+      throw new TxError(`refusing a ${kind} that a coin of another account than its payer funds`)
+  }
   const paid = tx.inputs
-    .filter((i) => !i.utxo.covenantId && i.utxo.scriptPublicKey.toLowerCase() === spk)
+    .filter((i) => i.utxo.scriptPublicKey.toLowerCase() === spk)
     .reduce((n, i) => n + i.utxo.amount, 0n)
   const back = tx.outputs.filter((o) => o.scriptPublicKey.toLowerCase() === spk).reduce((n, o) => n + o.value, 0n)
   const fee = tx.inputs.reduce((n, i) => n + i.utxo.amount, 0n) - tx.outputs.reduce((n, o) => n + o.value, 0n)
@@ -434,7 +489,9 @@ export function checkCeiling(tx: Tx, payerSpk: string, limit: bigint, kind: stri
 /**
  * Whether the node proves the switchover. `top` is the claimed top gap, and `held` is what the
  * node answers at that gap's address. The address commits to the whole state, so a state that the
- * node does not hold finds nothing there.
+ * node does not hold finds nothing there. Anyone can pay to that address, so only an output under
+ * the new registry's covenant id at exactly the gap value counts, and anything else there is
+ * ignored.
  */
 export function proveSwitchover(
   registry: RegistryV2,
@@ -443,14 +500,11 @@ export function proveSwitchover(
   virtualDaa: number
 ): boolean {
   const spk = toHex(registry.gap.scriptPublicKey(encodeGapStateV2(top)))
-  const gaps = held.filter((u) => u.scriptPublicKey.toLowerCase() === spk)
-  for (const u of gaps) {
-    if (u.covenantId?.toLowerCase() !== registry.registryCovenantId)
-      throw new TxError("the UTXO at the top gap's address carries another covenant id than the new registry's")
-    if (u.amount !== BigInt(registry.params.gap_value))
-      throw new TxError(`the top gap holds ${u.amount} sompi, not a gap's value`)
-  }
-  return gaps.length > 0 && switched(registry.params, top, virtualDaa)
+  if (held.some((u) => u.scriptPublicKey.toLowerCase() !== spk))
+    throw new TxError("the node answered with a UTXO at another address than the top gap's")
+  const value = BigInt(registry.params.gap_value)
+  const gap = held.some((u) => u.covenantId?.toLowerCase() === registry.registryCovenantId && u.amount === value)
+  return gap && switched(registry.params, top, virtualDaa)
 }
 
 // ---- a multisig funder ---------------------------------------------------------------------

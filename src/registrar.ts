@@ -38,7 +38,7 @@ import {
   funderHash,
   phase as phaseOf,
 } from '@dotk/sdk'
-import { assemble, FUNDING_COMPUTE_BUDGET, FUNDING_SIG_SCRIPT_LEN, measuredClone, type Assembled } from './assemble.js'
+import { assemble, FUNDING_COMPUTE_BUDGET, FUNDING_SIG_SCRIPT_LEN, type Assembled } from './assemble.js'
 import {
   type DroppedSubname,
   type PlannedSubname,
@@ -47,7 +47,7 @@ import {
   refuseUnreachableSubnames,
 } from './records.js'
 import { assembleSweep, cardMint, type CardPlan, type CardSweep } from './cards.js'
-import { COINBASE_MATURITY, fullBlockHeadroom, massesOf, relayMinimumFee, requiredFee } from './mass.js'
+import { COINBASE_MATURITY, fullBlockHeadroom } from './mass.js'
 import { transactionId } from './sighash.js'
 
 import { CommitNotMinedError, NodeError, SubmitError, TxError, UndecodableCardError } from './errors.js'
@@ -69,7 +69,7 @@ import {
   multisigKeys,
   multisigSigLen,
   proveSwitchover,
-  refundTx,
+  refundAtFeerate,
   registerIntent,
   releaseIntentV2,
   type GapV2,
@@ -962,7 +962,13 @@ export class Registrar {
     })
     if (era === 'new') {
       const limit = ceilingV2(this.v2.params, 'transfer', null, cards.mint !== undefined)
-      checkCeiling(assembled.tx, toHex(scriptPublicKeyOf(this.account.address, this.dotk)), limit, 'transfer')
+      checkCeiling(
+        assembled.tx,
+        toHex(scriptPublicKeyOf(this.account.address, this.dotk)),
+        limit,
+        'transfer',
+        assembled.fundingInputs
+      )
     }
 
     // The wallet signs every card input under the account's key, because `cardsHeld` lists only
@@ -1517,6 +1523,8 @@ export class Registrar {
    */
   private async planRegistrationV2(bare: string, options: RegisterOptions | undefined): Promise<RegistrationPlanned> {
     const v2 = this.v2
+    // A multisig funder's deed is approved by its co-present funding input, which needs no owner seat.
+    if (this.account.redeemScript === undefined) this.requireSigner()
     const salt = options?.salt === undefined ? randomSalt() : bytes32Of(options.salt, 'salt')
     const reveal = this.revealOf(bare, salt, options?.records)
     const gap = await this.coveringGapV2(bare, options?.covering, options)
@@ -1535,7 +1543,7 @@ export class Registrar {
     if (commit.changeIndex < 0) {
       throw new TxError('this commit leaves no change to fund the register from. Fund this wallet with a larger coin')
     }
-    checkCeiling(commit.tx, changeSpk, ceilingV2(v2.params, 'commit', bare, false), 'commit')
+    checkCeiling(commit.tx, changeSpk, ceilingV2(v2.params, 'commit', bare, false), 'commit', commit.fundingInputs)
     const txid = transactionId(commit.tx)
     const stake = { outpoint: { transactionId: txid, index: 0 }, amount: BigInt(v2.params.commit_stake) }
     const register = this.registerOf(
@@ -1606,7 +1614,8 @@ export class Registrar {
       assembled.tx,
       changeSpk,
       ceilingV2(v2.params, 'register', reveal.name, reveal.card !== null),
-      'register'
+      'register',
+      assembled.fundingInputs
     )
     return {
       name: reveal.name,
@@ -1730,7 +1739,13 @@ export class Registrar {
       requiredFunding: 0n,
       ...this.signing,
     })
-    checkCeiling(assembled.tx, changeSpk, ceilingV2(v2.params, 'release', null, false), 'release')
+    checkCeiling(
+      assembled.tx,
+      changeSpk,
+      ceilingV2(v2.params, 'release', null, false),
+      'release',
+      assembled.fundingInputs
+    )
     return {
       name: deed.state.name,
       fromDeed: deedAddressOfState(v2, deed.state),
@@ -1777,25 +1792,11 @@ export class Registrar {
     if (!coin)
       throw new TxError('a refund spends one coin of this account beside the commit, and this account holds none')
     const { feerate, readyMass } = await this.market(options)
-    const cap = BigInt(v2.params.refund_fee)
-    const build = (fee: bigint) =>
-      refundTx(v2, commit, toHex(commitment), funderSpk, coin, fee, this.funder.fundingComputeBudget)
-    let fee = 0n
-    let tx = build(fee)
-    for (let pass = 0; pass < 64; pass++) {
-      const need = requiredFee(measuredClone(tx, [1], this.funder.fundingSigLen), feerate, readyMass)
-      const next = need < cap ? need : cap
-      if (next <= fee) break
-      fee = next
-      tx = build(fee)
-    }
-    const mass = massesOf(measuredClone(tx, [1], this.funder.fundingSigLen))
-    if (relayMinimumFee(mass.fee) > fee) {
-      throw new TxError(
-        `this refund needs ${relayMinimumFee(mass.fee)} sompi to relay, over the ${cap} sompi a refund can pay`
-      )
-    }
-    checkCeiling(tx, toHex(funderSpk.slice(2)), ceilingV2(v2.params, 'refund', null, false), 'refund')
+    const { tx, fee, mass } = refundAtFeerate(v2, commit, toHex(commitment), funderSpk, coin, feerate, readyMass, {
+      sigLen: this.funder.fundingSigLen,
+      computeBudget: this.funder.fundingComputeBudget,
+    })
+    checkCeiling(tx, toHex(funderSpk.slice(2)), ceilingV2(v2.params, 'refund', null, false), 'refund', [1])
     const assembled: Assembled = { tx, fee, mass, fundingInputs: [1], changeIndex: -1 }
     return { commitment: toHex(commitment), fee, returned: commit.amount - fee, ...planned(assembled, []) }
   }

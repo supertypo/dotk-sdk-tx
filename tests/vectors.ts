@@ -224,3 +224,15 @@ export const vectorsV2 = JSON.parse(readFileSync(new URL('testnet-10/vectors.v2.
 if (vectorsV2.manifest.registryCovenantId !== client.protocolV2?.registryCovenantId) {
   throw new Error('testnet-10: vectors.v2.json was written from another new registry than the bundled one')
 }
+// A section that the generator stops writing would otherwise replay as zero cases and pass.
+for (const section of ['sigScript', 'assembly', 'ceiling', 'ceilingCheck', 'multisigSigScript'] as const) {
+  if (vectorsV2[section].length === 0) throw new Error(`testnet-10: vectors.v2.json holds no ${section} case`)
+}
+for (const kind of ['commit', 'register', 'refund', 'transfer', 'release']) {
+  if (!vectorsV2.assembly.some((c) => c.kind === kind))
+    throw new Error(`testnet-10: vectors.v2.json assembles no ${kind}`)
+}
+for (const section of [vectorsV2.ceilingCheck, vectorsV2.multisigSigScript]) {
+  if (!section.some((c) => c.accepted) || section.every((c) => c.accepted))
+    throw new Error('testnet-10: vectors.v2.json needs an accepted and a refused case in every judged section')
+}

@@ -28,7 +28,12 @@ The record starts at 1.2.0.
   signature in it is valid. `SignatureOptions.fundingRedeem` carries the redeem script there.
   `AssembleOptions` gains `fundingSigLen` and `fundingComputeBudget`.
 - The builders of the new registry are exports: `commitIntent`, `registerIntent`, `refundTx`,
-  `releaseIntentV2`, `ceilingV2`, `checkCeiling`, `proveSwitchover` and the multisig helpers.
+  `refundAtFeerate`, `releaseIntentV2`, `ceilingV2`, `checkCeiling`, `proveSwitchover` and the
+  multisig helpers. `checkCeiling` takes the funding inputs, and every one must pay from the payer.
+- `proveSwitchover` counts only an output under the new registry's covenant id at exactly the gap
+  value. Another coin at the top gap's address proves nothing and blocks nothing.
+- A registration refuses an owner key that is not on the curve, and a wallet that cannot authorize
+  the deed it mints, on the new registry as on the old one.
 - A deed of the new registry held under a P2SH or covenant-id owner neither transfers nor
   releases through this version.
 
