@@ -303,7 +303,8 @@ describe('the reveal checks', () => {
       card: null,
     }
     expect(() => checkReveal(reveal)).toThrow(/no key a wallet can sign for/)
-    expect(() => checkReveal({ ...reveal, owner: registry.registryCovenantId })).not.toThrow()
+    const generatorX = '79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798'
+    expect(() => checkReveal({ ...reveal, owner: generatorX })).not.toThrow()
   })
 })
 
