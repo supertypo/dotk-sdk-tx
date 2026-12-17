@@ -103,8 +103,9 @@ export interface RegistrarOptions {
 /** What a transfer can carry besides the name. */
 export interface TransferOptions extends NodeCallOptions {
   /**
-   * Records for the name's new owner. This package mints them as a card that owner can sweep.
-   * Without records it mints no card.
+   * Records for a save, which is a transfer to the name's own owner. This package mints them as a
+   * card that owner can sweep. A transfer to another owner takes none, because readers ignore a
+   * card on a transaction that changes the owner, so the new owner saves their own afterwards.
    */
   records?: Records | undefined
   /**
@@ -910,16 +911,15 @@ export class Registrar {
   /**
    * Cost and shape a transfer without asking the wallet for anything.
    *
-   * With `records`, the transfer mints a card for the new owner beside the moved deed. By default
-   * it also sweeps the cards this account minted on the name. Their value comes back with the
-   * change.
+   * With `records`, which only a transfer to the name's own owner takes, the transfer mints a card
+   * beside the deed. By default it also sweeps the cards this account minted on the name. Their
+   * value comes back with the change.
    *
    * With an API this reads the name's live card either way, at one API call and one node probe. A
    * transfer that mints no card ends every subname the card holds, and `cards.subnamesDropped`
    * lists them for the seller to read before they sign.
    *
-   * A transfer to another owner ends them too, `records` or not. That card is retired, so the
-   * new owner's card seats the `sub:` entries `records` names and no other.
+   * A transfer to another owner ends them too, because that card is retired.
    */
   async planTransfer(name: string, to: string, options?: TransferOptions): Promise<TransferPlanned> {
     const recipient = parseAddress(to, this.dotk.prefix)
@@ -945,9 +945,10 @@ export class Registrar {
     // state. A sale retires the card, so no `sub:` entry of it reaches the buyer's card.
     const sameOwner =
       target.ownerType === deed.state.ownerType && toHex(target.owner) === deed.state.owner.toLowerCase()
-    if (drops.length > 0 && !sameOwner) {
+    if (options?.records !== undefined && !sameOwner) {
       throw new TxError(
-        'a transfer to another owner ends every subname on the card, so `dropSubnames` names nothing that stays'
+        "records ride only on a transfer to the name's own owner, because readers ignore a card on a transaction " +
+          'that changes the owner. The new owner saves their own records after the transfer'
       )
     }
     const cards: CardPlan = {

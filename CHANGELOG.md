@@ -38,6 +38,9 @@ The record starts at 1.2.0.
   value. Another coin at the top gap's address proves nothing and blocks nothing.
 - A registration refuses an owner key that is not on the curve, and a wallet that cannot authorize
   the deed it mints, on the new registry as on the old one.
+- A transfer to another owner mints no card. `transferIntent` with a mint and `planTransfer` with
+  `records` throw `TxError` there, because readers ignore a card on a transaction that changes the
+  deed's owner. A save, a transfer to the owner the deed has, is the one transfer that mints.
 - A deed of the new registry held under a P2SH or covenant-id owner neither transfers nor
   releases through this version.
 

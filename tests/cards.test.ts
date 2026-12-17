@@ -165,7 +165,7 @@ describe('a transfer carrying cards', () => {
 })
 
 describe('what a card refuses', () => {
-  const c = vectors.cardAssembly[0]!
+  const c = vectors.cardAssembly.find((v) => v.owner !== v.newOwner)!
   const deed = () => deedOf(c.name, c.ownerType, c.owner, c.deedOutpoint[0], c.deedOutpoint[1])
   const mint = (name: string) =>
     cardMint(fromHex(dotk.keyOf(name)), { url: 'x' }, c.newOwnerType, hex32(c.newOwner, 'spender'))
@@ -185,12 +185,20 @@ describe('what a card refuses', () => {
   })
 
   it('a mint for another name', () => {
+    const held = deedOf(c.name, c.newOwnerType, c.newOwner, c.deedOutpoint[0], c.deedOutpoint[1])
     expect(() =>
-      transferIntent(registry, registry.deedAbi, deed(), c.newOwnerType, c.newOwner, {
+      transferIntent(registry, registry.deedAbi, held, c.newOwnerType, c.newOwner, {
         mint: mint('other'),
         sweep: [],
       })
     ).toThrow(/for this name/)
+  })
+
+  /** Readers ignore a card on a transaction that changes the owner, so a sale or a gift mints none. */
+  it('a mint in a transfer to another owner', () => {
+    expect(() =>
+      transferIntent(registry, registry.deedAbi, deed(), c.newOwnerType, c.newOwner, { mint: mint(c.name), sweep: [] })
+    ).toThrow(/only in a transfer that keeps the owner/)
   })
 
   it('a mint outside a transfer', () => {

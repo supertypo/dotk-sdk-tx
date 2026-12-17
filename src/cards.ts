@@ -42,7 +42,7 @@ export interface CardPlan {
   retires?: boolean | undefined
 }
 
-/** The card a transfer mints for a name's next owner, with these records. */
+/** The card that a records save mints for the name's owner, with these records. */
 export function cardMint(key: Uint8Array, records: Records, spenderType: number, spender: Uint8Array): CardMint {
   const blob = encodeRecords(records)
   return { state: cardState(key, recordsOf(blob), spenderType, spender), blob }

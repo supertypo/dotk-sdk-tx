@@ -244,7 +244,7 @@ await registrar.submit(plan)
 await registrar.saveRecords('alice.k', null) // clear them: sweep, mint nothing
 ```
 
-A mint keeps what it cannot show, on a save and on a transfer with records alike. The live card's
+A mint keeps what it cannot show. The live card's
 opaque values are `{ opaque: '<hex>' }`. The ones under keys the given set does not name are
 carried into the new card. `plan.cards.carried` and `plan.cards.dropped` list them by key, so a
 signing surface can name them. A `sub:` entry is in neither list, because the two subname
@@ -274,8 +274,10 @@ transfer that mints no card over the same card throws nothing, because it writes
 
 A card holds `CARD_VALUE` (0.5 KAS), and it is the spender's to take back. A transfer sweeps the
 account's cards on the name by default, so their value returns with the change.
-`planTransfer(name, to, { records })` mints the new owner's card in the same transaction, as its
-output 1.
+
+A transfer to another owner mints no card, and `planTransfer(name, to, { records })` throws
+`TxError` there. Readers ignore a card on a transaction that changes the deed's owner, so the new
+owner saves their own records after the transfer.
 
 `{ sweep: false }` leaves the cards where they are. `planSweep(name?)` and `sweep(name?)` reclaim
 whatever was left, paid for by the cards themselves. A sweep takes what the API lists for the
@@ -323,8 +325,8 @@ is refused.
 
 `dropSubnames` names each label as the card stores it, so a client can remove a `sub:Bob` that no
 lookup reaches. A drop writes back the set it read, so this package refuses one while nobody can
-say what the live card carries. It refuses one without `records` too, and one on a transfer to
-another owner, because both of those end every subname already.
+say what the live card carries. It refuses one without `records` too, because that plan ends
+every subname already.
 
 Under the name `k` this package refuses a `sub:` entry a save adds or changes. A reader strips one
 `.k` suffix, so no lookup reaches such an entry.
@@ -340,10 +342,8 @@ A transfer that retires a live card this account cannot sweep still plans, becau
 deed ends that card. `saveRecords(name, null)` is how a holder ends a card somebody else seated.
 The node has to prove the card first, so a listing the node refutes leaves nothing to do.
 
-A transfer to another owner carries no `sub:` entry of the live card into the new owner's card.
-That owner mints their own. `planTransfer(name, to, { records })` seats the `sub:` entries
-`records` names and no other, and each one is `added`. A seller who reads the live set and hands
-it back whole strips the `sub:` keys first, or the refused ones throw.
+A transfer to another owner carries no `sub:` entry of the live card. The new owner seats their
+own with a save.
 
 ## What you supply
 

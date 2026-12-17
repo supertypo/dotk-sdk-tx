@@ -804,25 +804,16 @@ describe('cards', () => {
     expect(cleared.cards.minted).toBe(false)
   })
 
-  it('mints for the recipient on a transfer with records, and sweeps unless told not to', async () => {
+  it('sweeps on a transfer unless told not to, and mints no card for the recipient', async () => {
     const old = oldCard()
     const node = nodeWith({ [old.address]: [old.utxo] })
     const registrar = new Registrar({ dotk: dotkListing([old.listing]), node, signer: new LocalSigner(), account })
 
-    const carried = await registrar.planTransfer(NAME, recipient, { records })
-    expect(carried.cards).toEqual({
-      minted: true,
-      swept: 1,
-      value: 0n,
-      carried: [],
-      dropped: [],
-      subnames: [],
-      subnamesDropped: [],
-      cardRead: true,
-      complete: true,
-    })
-    const minted = decodeCardPayload(fromHex(carried.assembled.tx.payload))!
-    expect(toHex(minted.state.spender)).toBe(dotk.ownerOf(recipient).owner)
+    const swept = await registrar.planTransfer(NAME, recipient)
+    expect(swept.cards.minted).toBe(false)
+    expect(swept.cards.swept).toBe(1)
+    expect(swept.assembled.tx.payload).toBe('')
+    await expect(registrar.planTransfer(NAME, recipient, { records })).rejects.toThrow(/own owner/)
 
     const kept = await registrar.planTransfer(NAME, recipient, { sweep: false })
     expect(kept.cards).toEqual({
@@ -1045,29 +1036,21 @@ describe('cards', () => {
     })
 
     /**
-     * A transfer to another owner retires the card and every subname on it. The buyer mints
-     * their own, so nothing of the seller's claims rides into it.
+     * A transfer to another owner retires the card and every subname on it, and mints no card,
+     * because readers ignore a card on a transaction that changes the owner. The buyer saves their
+     * own afterwards.
      */
-    it("carries no subname of the seller into the buyer's card, and lists what ends", async () => {
+    it('refuses records on a transfer to another owner, and lists what ends', async () => {
       const registrar = holding({ 'sub:pay': pays, url: 'seller' })
-      const plan = await registrar.planTransfer(NAME, recipient, { records: { url: 'buyer' } })
-      expect(mintedRecords(plan)).toEqual({ url: 'buyer' })
-      expect(plan.cards.subnames).toEqual([])
+      const plan = await registrar.planTransfer(NAME, recipient)
+      expect(plan.cards.minted).toBe(false)
       expect(plan.cards.subnamesDropped).toEqual([{ label: 'pay', address: payeeAddress }])
-
-      // What the seller seats for the buyer is what they named, and it is new to that card.
-      const seated = await registrar.planTransfer(NAME, recipient, {
-        records: { url: 'buyer', 'sub:pay': paysSecond },
-      })
-      expect(seated.cards.subnames).toEqual([{ label: 'pay', address: secondAddress, change: 'added' }])
-      // One mark per label: a re-seated entry is added, and never ended beside it.
-      expect(seated.cards.subnamesDropped).toEqual([])
-      expect(mintedRecords(seated)).toEqual({ url: 'buyer', 'sub:pay': paysSecond })
-
-      // Every subname ends there, so a drop names nothing that stays.
+      await expect(registrar.planTransfer(NAME, recipient, { records: { url: 'buyer' } })).rejects.toThrow(
+        /only on a transfer to the name's own owner/
+      )
       await expect(
         registrar.planTransfer(NAME, recipient, { records: { url: 'buyer' }, dropSubnames: ['pay'] })
-      ).rejects.toThrow(/names nothing that stays/)
+      ).rejects.toThrow(/only on a transfer to the name's own owner/)
     })
 
     /**

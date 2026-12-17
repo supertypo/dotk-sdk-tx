@@ -144,6 +144,14 @@ export function transferIntent(
       `this transfer of ${names.display(deed.state.name)} mints no card and sweeps none, ` + 'so there is nothing to do'
     )
   }
+  // Readers take a card only from a transaction that kept the deed's owner, so a card that rides
+  // on a sale or a gift counts for nobody, and its value is sunk.
+  if (cards.mint && !sameOwner) {
+    throw new TxError(
+      'a card is minted only in a transfer that keeps the owner, and this transfer moves the name to another one. ' +
+        'The new owner saves their own records after the transfer'
+    )
+  }
   validateOwner(newOwnerType, newOwner, registry.registryCovenantId)
 
   // The placeholder rides where the owner's signature will. A deed nobody signs for was refused above.
@@ -195,9 +203,8 @@ export function transferIntent(
     scriptVersion: 0,
     covenant: { authorizingInput: 0, covenantId: registry.registryCovenantId },
   })
-  // A card in this transfer is minted for the deed's next key. One that commits to another name
-  // is inert the moment it confirms, because a card is pinned to its own deed, and its value is
-  // sunk.
+  // A card that commits to another name is inert the moment it confirms, because a card is pinned
+  // to its own deed, and its value is sunk.
   if (cards.mint && toHex(cards.mint.state.key) !== expectedKey) {
     throw new TxError('a card minted in this transfer must be for this name')
   }
