@@ -36,7 +36,10 @@ import {
   encodeGapStateV2,
   equal,
   funderHash,
+  KEY_MAX,
+  KEY_MIN,
   phase as phaseOf,
+  type Phase,
 } from '@dotk/sdk'
 import { assemble, FUNDING_COMPUTE_BUDGET, FUNDING_SIG_SCRIPT_LEN, type Assembled } from './assemble.js'
 import {
@@ -528,17 +531,69 @@ export class Registrar {
    * Where this registrar builds now. On a network with one registry it is always the old one,
    * with no node call. Otherwise the node's virtual DAA score places it, and from the new
    * registry's opening the node must prove the switchover, as {@link proveSwitchover} does.
+   *
+   * Every build on the old registry of such a network passes here, except the recovery set. Where
+   * the node's score keeps the old registry open, {@link witnessed} asks the other sources too.
    */
   async phase(options?: NodeCallOptions): Promise<RegistrarPhase> {
     const v2 = this.dotk.protocolV2
     if (!v2) return { era: 'old', virtualDaa: null, splitOpen: true, oldOpen: true, opened: false, switched: false }
     const daa = await this.virtualDaa(options)
-    const p = phaseOf(v2.params, daa)
+    let p = phaseOf(v2.params, daa)
     let era: RegistrarPhase['era'] = 'frozen'
     if (this.latched) era = 'new'
-    else if (p.oldOpen) era = 'old'
-    else if (p.opened && this.dotk.api && (await this.proveSwitchover(options))) era = 'new'
+    else if (p.oldOpen) {
+      p = await this.witnessed(v2, p, daa, options)
+      if (p.oldOpen) era = 'old'
+    } else if (p.opened && this.dotk.api && (await this.proveSwitchover(options))) era = 'new'
     return { era, virtualDaa: daa, ...p, switched: this.latched }
+  }
+
+  /**
+   * The node's phase, closed by every other source of the chain position, because a node that
+   * lags or lies reports a DAA score before the stop. A source that cannot answer refuses.
+   *
+   * The node must be synced, and it must still hold the genesis gap of the new registry, which
+   * `setRoot` spends after the cutoff. The API must be caught up on this network. Its last block
+   * gives a second phase, and the later of the two counts. A migration root that it reports puts
+   * the chain past the cutoff. The API can only close the old registry, never open it.
+   */
+  private async witnessed(v2: RegistryV2, p: Phase, daa: number, options: NodeCallOptions | undefined): Promise<Phase> {
+    const closed: Phase = { ...p, splitOpen: false, oldOpen: false }
+    const isSynced = this.node.isSynced?.bind(this.node)
+    if (!isSynced) {
+      throw new TxError(
+        'this node cannot report whether it is synced, and this network has a new registry, so this package builds nothing on the old registry'
+      )
+    }
+    if (!(await this.asked('node', options, (signal) => isSynced(signal ? { signal } : undefined)))) {
+      throw new TxError('the node is not synced, so it cannot place the chain against the cutoff of the old registry')
+    }
+    const api = this.dotk.api
+    if (!api) {
+      throw new ConfigError(
+        'a build on the old registry of a network with a new registry needs `api`, which bounds where the node places the chain'
+      )
+    }
+    const genesis = encodeGapStateV2({ lo: KEY_MIN, hi: KEY_MAX, root: new Uint8Array(32), count: 0, next: 0 })
+    const at = v2.gap.address(this.dotk.prefix, genesis).text
+    const [held, health] = await Promise.all([
+      this.asked('node', options, (signal) => this.node.utxosOf(at, signal ? { signal } : undefined)),
+      api.health(options),
+    ])
+    if (!held.some((u) => u.covenantId?.toLowerCase() === v2.registryCovenantId)) return closed
+    const s = health.successor
+    const rooted = typeof s?.listRoot === 'string' || (typeof s?.chainRoot === 'string' && !/^0*$/.test(s.chainRoot))
+    if (rooted) return closed
+    if (health.network !== v2.network) throw new TxError(`the API is on ${health.network}, not ${v2.network}`)
+    // The body is the API's, so the flag is read as what it is at run time.
+    if ((health.caughtUp as unknown) !== true) {
+      throw new TxError('the API is not caught up with the chain, so it cannot bound where the node places it')
+    }
+    const last = health.lastBlock?.daaScore
+    if (typeof last !== 'number' || !Number.isSafeInteger(last)) throw new TxError('the API reports no last block')
+    const q = phaseOf(v2.params, Math.max(daa, last))
+    return { ...p, splitOpen: p.splitOpen && q.splitOpen, oldOpen: p.oldOpen && q.oldOpen }
   }
 
   /**

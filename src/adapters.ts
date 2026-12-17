@@ -43,7 +43,7 @@ export interface TxWasmUtxoEntryReference extends ReadWasmEntry {
 export interface TxWasmRpcClient extends ReadWasmClient {
   getUtxosByAddresses(request: { addresses: string[] }): Promise<{ entries: TxWasmUtxoEntryReference[] }>
   /** Reached to confirm a network and to read the virtual DAA score. */
-  getServerInfo?(): Promise<{ networkId?: string; virtualDaaScore?: bigint | number | string }>
+  getServerInfo?(): Promise<{ networkId?: string; virtualDaaScore?: bigint | number | string; isSynced?: boolean }>
   getFeeEstimate(request: Record<string, never>): Promise<{ estimate?: FeeEstimate }>
   /** Experimental in the node. A client without it prices on fee mass. */
   getFeeEstimateExperimental?(request: { verbose: boolean }): Promise<FeeEstimateExperimental | undefined>
@@ -59,6 +59,12 @@ function virtualDaaOf(info: { virtualDaaScore?: unknown } | null | undefined): b
   if (typeof daa !== 'bigint' && typeof daa !== 'number' && typeof daa !== 'string')
     throw new TxError('the node answered its server info without a virtual DAA score')
   return BigInt(daa)
+}
+
+/** The sync flag of a server info answer, refused when the answer lacks it. */
+function syncedOf(info: { isSynced?: unknown } | null | undefined): boolean {
+  if (typeof info?.isSynced !== 'boolean') throw new TxError('the node answered its server info without a sync flag')
+  return info.isSynced
 }
 
 /** `IFeeEstimate`. The priority bucket is the fallback, because a node always has one. */
@@ -140,6 +146,13 @@ export function txNodeOverWasm(client: TxWasmRpcClient | (() => TxWasmRpcClient)
       const live = rpc()
       if (!live.getServerInfo) throw new TxError('this client cannot report the virtual DAA score')
       return virtualDaaOf(await live.getServerInfo())
+    },
+
+    async isSynced(options) {
+      await guard(options)
+      const live = rpc()
+      if (!live.getServerInfo) throw new TxError('this client cannot report whether the node is synced')
+      return syncedOf(await live.getServerInfo())
     },
 
     async readyMass(options) {
@@ -238,6 +251,11 @@ export function txNodeOverWrpc(call: WrpcCall, network?: string): TxNode {
     async daaScore(options) {
       await guard(options)
       return virtualDaaOf((await call('getServerInfo', {}, options)) as { virtualDaaScore?: unknown })
+    },
+
+    async isSynced(options) {
+      await guard(options)
+      return syncedOf((await call('getServerInfo', {}, options)) as { isSynced?: unknown })
     },
 
     async readyMass(options) {

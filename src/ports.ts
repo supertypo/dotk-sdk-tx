@@ -43,6 +43,11 @@ export interface TxNode {
    */
   daaScore?(options?: NodeCallOptions): Promise<bigint>
   /**
+   * Whether the node reports itself synced. Optional, but a build on the old registry of a network
+   * with a new registry needs it, because a node that is behind places the chain too early.
+   */
+  isSynced?(options?: NodeCallOptions): Promise<boolean>
+  /**
    * Broadcast a signed transaction and answer its id. The argument is the transaction and not a
    * serialized body, because how it goes on the wire belongs to the transport. `toSafeJson` and
    * `toRpcTransaction` are the two shapes.

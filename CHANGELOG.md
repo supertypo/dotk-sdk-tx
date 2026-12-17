@@ -12,7 +12,11 @@ The record starts at 1.2.0.
   `getServerInfo`.
 - `Registrar.phase()` answers the era, `old`, `frozen` or `new`. The old registry takes no new
   registration from `cutoff_daa - SPLIT_STOP_DAA` and no other build from
-  `cutoff_daa - OLD_STOP_DAA`. From `open_daa`, the node must prove the switchover before
+  `cutoff_daa - OLD_STOP_DAA`. A build on the old registry also needs a synced node that still
+  holds the genesis gap of the new registry, and an API that is caught up on this network. The
+  later phase of the node and the API counts, and a migration root that the API reports closes the
+  old registry. `TxNode` gains the optional `isSynced()`, which `txNodeOverWasm` and
+  `txNodeOverWrpc` read from `getServerInfo`. From `open_daa`, the node must prove the switchover before
   anything builds on the new registry. `Registrar.proveSwitchover()` asks it, and a registrar keeps
   a yes for its whole life.
 - In the `new` era, `planRegistration`, `register`, `planActivate`, `planTransfer`, `planRecords`

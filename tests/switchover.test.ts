@@ -24,7 +24,7 @@ import {
 } from '@dotk/sdk'
 import { schnorr } from '@noble/curves/secp256k1.js'
 import { describe, expect, it } from 'vitest'
-import { txNodeOverWrpc } from '../src/adapters.js'
+import { txNodeOverWasm, txNodeOverWrpc, type TxWasmRpcClient } from '../src/adapters.js'
 import { MAX_FEE_SOMPI } from '../src/assemble.js'
 import { TxError } from '../src/errors.js'
 import type { Account, SignRequest, Signer, SpendableUtxo, TxNode } from '../src/ports.js'
@@ -52,6 +52,8 @@ const KEY = names.keyBytesOf(NAME)
 
 const ROOT = new Uint8Array(32).fill(9)
 const TOP: GapStateV2 = { lo: new Uint8Array(32), hi: KEY_MAX, root: ROOT, count: 3, next: 3 }
+/** The new registry's genesis gap, which `setRoot` spends after the cutoff. */
+const GENESIS: GapStateV2 = { lo: new Uint8Array(32), hi: KEY_MAX, root: new Uint8Array(32), count: 0, next: 0 }
 const outOf = (g: GapStateV2): GapOut => ({
   lo: toHex(g.lo),
   hi: toHex(g.hi),
@@ -76,6 +78,7 @@ class FakeNode implements TxNode {
   readonly at = new Map<string, SpendableUtxo[]>()
   readonly submitted: Tx[] = []
   daa: number
+  synced = true
   onSubmit: (tx: Tx) => void = () => undefined
   constructor(daa: number) {
     this.daa = daa
@@ -104,6 +107,9 @@ class FakeNode implements TxNode {
   }
   async daaScore(): Promise<bigint> {
     return BigInt(this.daa)
+  }
+  async isSynced(): Promise<boolean> {
+    return this.synced
   }
   async submit(tx: Tx): Promise<string> {
     this.submitted.push(tx)
@@ -142,6 +148,49 @@ class MapSigner implements Signer {
 function setup(daa: number, signer: Signer = new MapSigner(), who: Account = account) {
   const node = new FakeNode(daa)
   return { node, registrar: new Registrar({ dotk, node, signer, account: who }), signer }
+}
+
+/** What the API's `/health` answers, which a test moves. Null leaves the API unreachable. */
+interface FakeApi {
+  health: Record<string, unknown> | null
+}
+
+/** A client whose API serves `/health` from `api`, and answers for the old registry elsewhere. */
+function dotkOver(api: FakeApi): Dotk {
+  const fetchFn: typeof fetch = async (input) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+    if (!api.health) throw new TypeError('fetch failed')
+    if (url.endsWith('/health')) return Response.json(api.health, { status: api.health['healthy'] ? 200 : 503 })
+    if (url.includes('/keys/')) return Response.json({ registryCovenantId: old.registryCovenantId })
+    if (url.endsWith('/cards')) return Response.json({ cards: [], registryCovenantId: old.registryCovenantId })
+    return Response.json({ error: 'not found', code: 'not_found' }, { status: 404 })
+  }
+  return new Dotk({ api: 'http://x', fetch: fetchFn, network: 'testnet-10' })
+}
+
+/**
+ * A setup on the old registry where every source agrees with the node: the node is synced and
+ * holds the genesis gap, and the API is caught up at the node's DAA score.
+ */
+function oldSetup(daa: number) {
+  const node = new FakeNode(daa)
+  node.gap(GENESIS, 'e0')
+  const api: FakeApi = {
+    health: {
+      healthy: true,
+      caughtUp: true,
+      tipDistance: 0,
+      netBps: 10,
+      active: 0,
+      pending: 0,
+      ownerUnknown: 0,
+      network: 'testnet-10',
+      registryCovenantId: old.registryCovenantId,
+      lastBlock: { hash: 'ab'.repeat(32), blueScore: daa, daaScore: daa, timestamp: 0 },
+    },
+  }
+  const registrar = new Registrar({ dotk: dotkOver(api), node, signer: new MapSigner(), account })
+  return { node, api, registrar }
 }
 
 /** A setup whose registrar saw the node prove the switchover. */
@@ -214,7 +263,7 @@ describe('the phase of a registrar', () => {
     [CUTOFF - OLD_STOP_DAA, 'frozen', false, false],
     [OPEN + 1, 'frozen', false, false],
   ])('at DAA %i is %s', async (daa, era, splitOpen, oldOpen) => {
-    const { registrar } = setup(daa)
+    const { registrar } = oldSetup(daa)
     expect(await registrar.phase()).toMatchObject({ era, splitOpen, oldOpen, virtualDaa: daa, switched: false })
   })
 })
@@ -277,12 +326,12 @@ describe('the switchover proof', () => {
 
 describe('the old registry near its cutoff', () => {
   it('refuses a new registration from SPLIT_STOP_DAA before the cutoff', async () => {
-    const { registrar } = setup(CUTOFF - SPLIT_STOP_DAA)
+    const { registrar } = oldSetup(CUTOFF - SPLIT_STOP_DAA)
     await expect(registrar.planRegistration(NAME)).rejects.toThrow(/takes no new registration/)
   })
 
   it('still transfers until OLD_STOP_DAA before the cutoff, and refuses from there', async () => {
-    const open = setup(CUTOFF - OLD_STOP_DAA - 1)
+    const open = oldSetup(CUTOFF - OLD_STOP_DAA - 1)
     oldDeed(open.node)
     const plan = await open.registrar.planTransfer(NAME, recipient)
     expect(plan.fromDeed).toBe(
@@ -294,6 +343,112 @@ describe('the old registry near its cutoff', () => {
     await expect(frozen.registrar.planRecords(NAME, { url: 'x' })).rejects.toThrow(TxError)
     await expect(frozen.registrar.planActivate(NAME)).rejects.toThrow(/takes no activation/)
     await expect(frozen.registrar.planRelease(NAME)).rejects.toThrow(/takes no release/)
+  })
+})
+
+/**
+ * A node that lags or lies reports a DAA score before the stop. Every other source of the chain
+ * position can close the old registry, and a source that cannot answer refuses the build.
+ */
+describe('the sources that close the old registry', () => {
+  const EARLY = CUTOFF - SPLIT_STOP_DAA - 1_000
+  const lastBlock = (daaScore: number) => ({ hash: 'ab'.repeat(32), blueScore: daaScore, daaScore, timestamp: 0 })
+
+  it('builds on the old registry while every source places the chain before the stop', async () => {
+    const { registrar, node } = oldSetup(EARLY)
+    oldDeed(node)
+    expect(await registrar.phase()).toMatchObject({ era: 'old', splitOpen: true, oldOpen: true })
+    await expect(registrar.planTransfer(NAME, recipient)).resolves.toBeDefined()
+  })
+
+  it('takes the later phase of a lagging node and a caught-up API', async () => {
+    const split = oldSetup(EARLY)
+    split.api.health!['lastBlock'] = lastBlock(CUTOFF - SPLIT_STOP_DAA)
+    expect(await split.registrar.phase()).toMatchObject({ era: 'old', splitOpen: false, oldOpen: true })
+    await expect(split.registrar.planRegistration(NAME)).rejects.toThrow(/takes no new registration/)
+
+    const frozen = oldSetup(EARLY)
+    frozen.api.health!['lastBlock'] = lastBlock(CUTOFF - OLD_STOP_DAA)
+    oldDeed(frozen.node)
+    expect(await frozen.registrar.phase()).toMatchObject({ era: 'frozen', splitOpen: false, oldOpen: false })
+    await expect(frozen.registrar.planTransfer(NAME, recipient)).rejects.toThrow(/takes no transfer this close/)
+    await expect(frozen.registrar.planRelease(NAME)).rejects.toThrow(/takes no release/)
+    await expect(frozen.registrar.planActivate(NAME)).rejects.toThrow(/takes no activation/)
+  })
+
+  it('refuses while the node is not synced', async () => {
+    const { registrar, node } = oldSetup(EARLY)
+    node.synced = false
+    oldDeed(node)
+    await expect(registrar.planTransfer(NAME, recipient)).rejects.toThrow(/not synced/)
+  })
+
+  it('refuses a node that cannot report whether it is synced', async () => {
+    const { node } = oldSetup(EARLY)
+    const blind: TxNode = {
+      utxosOf: (a) => node.utxosOf(a),
+      feerate: () => node.feerate(),
+      daaScore: () => node.daaScore(),
+      submit: (t) => node.submit(t),
+    }
+    const r = new Registrar({ dotk: dotkOver({ health: null }), node: blind, signer: new MapSigner(), account })
+    await expect(r.planTransfer(NAME, recipient)).rejects.toThrow(/cannot report whether it is synced/)
+  })
+
+  it('closes once the node shows the genesis gap of the new registry with a root', async () => {
+    const node = new FakeNode(EARLY)
+    node.gap({ ...GENESIS, root: ROOT, count: 3 }, 'e0')
+    oldDeed(node)
+    const { api } = oldSetup(EARLY)
+    const registrar = new Registrar({ dotk: dotkOver(api), node, signer: new MapSigner(), account })
+    expect(await registrar.phase()).toMatchObject({ era: 'frozen', oldOpen: false })
+    await expect(registrar.planTransfer(NAME, recipient)).rejects.toThrow(/takes no transfer this close/)
+  })
+
+  it.each([
+    ['on chain', { chainRoot: 'ab'.repeat(32) }],
+    ['in its own list', { listRoot: 'ab'.repeat(32) }],
+  ])('closes once the API reports a migration root %s', async (_, successor) => {
+    const { registrar, api } = oldSetup(EARLY)
+    api.health!['successor'] = { registryCovenantId: v2.registryCovenantId, current: false, ...successor }
+    expect(await registrar.phase()).toMatchObject({ era: 'frozen', oldOpen: false })
+  })
+
+  it('stays open on a zero root, which the genesis gap carries before the cutoff', async () => {
+    const { registrar, api } = oldSetup(EARLY)
+    api.health!['successor'] = { registryCovenantId: v2.registryCovenantId, chainRoot: '00'.repeat(32) }
+    expect((await registrar.phase()).era).toBe('old')
+  })
+
+  it('refuses while the API is unreachable', async () => {
+    const { registrar, api, node } = oldSetup(EARLY)
+    api.health = null
+    oldDeed(node)
+    await expect(registrar.planTransfer(NAME, recipient)).rejects.toThrow(/failed to reach the API/)
+  })
+
+  it('refuses while the API is behind the chain or on another network', async () => {
+    const behind = oldSetup(EARLY)
+    behind.api.health!['caughtUp'] = false
+    await expect(behind.registrar.phase()).rejects.toThrow(/not caught up/)
+    const elsewhere = oldSetup(EARLY)
+    elsewhere.api.health!['network'] = 'mainnet'
+    await expect(elsewhere.registrar.phase()).rejects.toThrow(/the API is on mainnet/)
+  })
+
+  it('refuses without an API', async () => {
+    const { registrar, node } = setup(EARLY)
+    node.gap(GENESIS, 'e0')
+    await expect(registrar.phase()).rejects.toThrow(/needs `api`/)
+  })
+
+  it('leaves the commit refund to every source being away', async () => {
+    const { node } = oldSetup(EARLY)
+    node.synced = false
+    holdCommit(node, revealOf())
+    const r = new Registrar({ dotk: dotkOver({ health: null }), node, signer: new MapSigner(), account })
+    const plan = await r.planCommitRefund({ commitment: toHex(revealCommitment(revealOf())) })
+    expect(plan.returned).toBe(BigInt(v2.params.commit_stake) - plan.fee)
   })
 })
 
@@ -533,5 +688,22 @@ describe('the DAA score of a wRPC node', () => {
     expect(await node.daaScore!()).toBe(123n)
     delete answers['virtualDaaScore']
     await expect(node.daaScore!()).rejects.toThrow(/without a virtual DAA score/)
+  })
+})
+
+describe('the sync flag of a node', () => {
+  it('reads it over wRPC, and refuses an answer without it', async () => {
+    const answers: Record<string, unknown> = { isSynced: false }
+    const node = txNodeOverWrpc(async (method) => (method === 'getServerInfo' ? answers : {}))
+    expect(await node.isSynced!()).toBe(false)
+    delete answers['isSynced']
+    await expect(node.isSynced!()).rejects.toThrow(/without a sync flag/)
+  })
+
+  it('reads it over the wasm client, and refuses a client that cannot report it', async () => {
+    const node = txNodeOverWasm({ getServerInfo: async () => ({ isSynced: true }) } as unknown as TxWasmRpcClient)
+    expect(await node.isSynced!()).toBe(true)
+    const mute = txNodeOverWasm({} as unknown as TxWasmRpcClient)
+    await expect(mute.isSynced!()).rejects.toThrow(/cannot report whether the node is synced/)
   })
 })

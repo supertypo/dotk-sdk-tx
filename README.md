@@ -180,6 +180,18 @@ must implement `daaScore()`. `phase()` answers the result:
 A registration on the old registry stops at `cutoff_daa - SPLIT_STOP_DAA`, because a PENDING deed
 needs time to activate before the cutoff.
 
+A node that lags, or lies, reports a DAA score before the stop. So while the node's score keeps
+the old registry open, `phase()` asks three more sources, and each one can only close it:
+
+- The node must report itself synced, so a node client must implement `isSynced()`.
+- The node must still hold the genesis gap of the new registry, with its zero root. `setRoot`
+  spends that gap, and only after the cutoff.
+- The API must be configured, on this network and caught up. Its last block gives a second phase,
+  and the later of the two counts. A migration root that it reports closes the old registry.
+
+A source that cannot answer refuses the build, so no build lands on the old registry after the
+cutoff on one node's word.
+
 The node proves the switchover, and the API only names what to prove. From `open_daa`, a plan asks
 the API for the top gap of the new registry. The node must hold that exact state under the new
 registry's covenant id, at the gap value. The state must also pass the switchover rule: the gap
@@ -375,8 +387,9 @@ will not answer it.
 
 To write your own node client instead, implement three methods. Add the optional
 `readyMass()` to price by the node's ready mempool mass, as the fee rules above describe. Without
-it, the fee is the feerate on the fee mass. Add `daaScore()`, the virtual DAA score, on a network
-with a new registry. This package refuses to build there without it.
+it, the fee is the feerate on the fee mass. Add `daaScore()`, the virtual DAA score, and
+`isSynced()`, the node's sync flag, on a network with a new registry. This package refuses to
+build there without the first, and refuses a build on the old registry there without the second.
 
 ```ts
 interface TxNode {
@@ -385,6 +398,7 @@ interface TxNode {
   submit(tx: Tx): Promise<string>
   readyMass?(): Promise<bigint | null>
   daaScore?(): Promise<bigint>
+  isSynced?(): Promise<boolean>
 }
 ```
 
