@@ -8,6 +8,9 @@ the registry, and this one builds, signs and sends transactions against it.
 npm install @dotk/sdk @dotk/sdk-tx
 ```
 
+Version 3 of this package needs version 3 of `@dotk/sdk`, which carries the registry of testnet-10
+and none for mainnet yet. On mainnet, stay on version 2 of both.
+
 This package asks you for a node and a signer. A wallet already has both. Nothing here dials
 anything or holds a key.
 
@@ -23,13 +26,13 @@ import { Registrar, nodesOver } from '@dotk/sdk-tx'
 
 // One client, both halves: reading a name and building a transaction ask different things of
 // it, so they are two objects.
-const { read, tx } = nodesOver(rpcClient, 'mainnet') // the first transaction call confirms the node is on it
+const { read, tx } = nodesOver(rpcClient, 'testnet-10') // the first transaction call confirms the node is on it
 
-const dotk = new Dotk({ node: read }) // the read client proves what it reads
+const dotk = new Dotk({ network: 'testnet-10', node: read }) // the read client proves what it reads
 const account = { address, ...dotk.ownerOf(address) } // the account that holds the name
 const registrar = new Registrar({ dotk, node: tx, signer, account })
 
-const plan = await registrar.planTransfer('alice.k', 'kaspa:qz…')
+const plan = await registrar.planTransfer('alice.k', 'kaspatest:qz…')
 // show plan.recipient and plan.fee, then:
 const txid = await registrar.submit(plan)
 ```
@@ -38,10 +41,8 @@ Show the person `plan.recipient`, which is the address they typed. `plan.fromDee
 `plan.toDeed` are where the deed itself sits. They are script addresses, and a reader cannot make
 sure that they are right.
 
-An unqualified client addresses mainnet, so addresses are `kaspa:`. `new Dotk({ network: 'testnet-10' })`
-addresses the testnet registry, whose addresses are `kaspatest:`. The registry belongs to the
-client. The network you give `nodesOver` selects nothing. It is the network that this package
-makes sure the node is on.
+The registry belongs to the client, so `new Dotk({ network })` selects it. The network you give
+`nodesOver` selects nothing. It is the network that this package makes sure the node is on.
 
 When you show nothing in between, use `registrar.transfer(name, to)` to do both steps at once.
 
@@ -55,15 +56,16 @@ For a registration, which is two transactions, pass `plan.commit` to `submit`, c
 | Call                                            | What it does                                                                                                                               |
 | ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
 | `planRegistration(name)` / `register(name)`     | the commit and the reveal, both built and measured before either is signed                                                                 |
-| `waitForCommit(plan)`                           | wait until the node shows a registration's commit mined, which is when its reveal is safe to send                                          |
+| `waitForCommit(plan)`                           | wait until the node shows a registration's commit mined and aged, which is when the reveal can spend it                                    |
 | `planTransfer(name, to)` / `transfer(name, to)` | hand a name over, sweep the account's cards on it, and list the subnames it ends                                                           |
-| `planActivate(name)`                            | the reveal alone, for a registration whose commit landed without it                                                                        |
+| `planActivate(name, { salt })`                  | the reveal alone, for a registration whose commit landed without it                                                                        |
 | `planRelease(name)` / `release(name)`           | end a registration, and get the bond and the gap value back                                                                                |
 | `planRecords(name, records)` / `saveRecords(…)` | save or clear a name's records, carrying the subnames the card holds                                                                       |
 | `planSweep(name?)` / `sweep(name?)`             | reclaim the cards this account left behind, paid for by the cards                                                                          |
 | `submit(planned)`                               | sign and send a plan, and answer the transaction id                                                                                        |
 | `resync()`                                      | forget the coins of submissions whose outcome was unknown, once the node settled                                                           |
 | `deedOf(name)`                                  | the deed UTXO a name's owner holds, proven on the node. Refused while a transaction this registrar sent that spends it awaits confirmation |
+| `planCommitRefund()` / `refund()`               | take back the stake of a commit that no reveal spent                                                                                       |
 
 Every call takes a final `{ signal }`, and every plan carries a `fee`. Every plan but the
 registration's carries a `request` that you can hand a wallet directly. The registration carries
@@ -72,9 +74,11 @@ one on each half.
 Under those calls are the parts that build them. A caller who assembles their own shape uses them
 directly:
 
-- `splitIntent`, `activateIntent`, `transferIntent` and `releaseIntent` build the protocol seats,
-  the inputs and outputs a covenant pins, with no funding attached.
+- `commitIntent`, `registerIntent`, `transferIntent` and `releaseIntent` build the protocol seats,
+  the inputs and outputs a covenant pins, with no funding attached. `refundAtFeerate` builds a
+  whole refund.
 - `assemble` adds coins, the fee and the change.
+- `ceiling` and `checkCeiling` hold a transaction to what its kind can take from the payer.
 - `selectFunding` picks the coins.
 - `massOverrun` and `storageMassOf` say whether a node can carry the result.
 - `classify` reads a node's rejection into a `Verdict`.
@@ -83,22 +87,23 @@ directly:
 ## Registering a name
 
 ```ts
-const plan = await registrar.planRegistration('alice.k')
+const salt = toHex(crypto.getRandomValues(new Uint8Array(32))) // `toHex` comes from `@dotk/sdk`
+// store the salt, then:
+const plan = await registrar.planRegistration('alice.k', { salt })
 // show plan.tier, plan.fee and plan.locked, then:
-const { commit, reveal } = await registrar.register('alice.k')
+const { commit, reveal } = await registrar.register('alice.k', { salt })
 ```
 
 `plan.tier` is the registration fee, paid to the devfund, which `@dotk/sdk` quotes as
 `quote(name).fee`. `plan.fee` is the network fee.
 
-A registration is two transactions. The commit spends the gap that covers the name. A gap is the
-registry's record of an empty stretch of keyspace, and every name is registered out of one. The
-commit writes a PENDING deed that holds the bond and the deposit. The reveal spends that deed,
-publishes the name, pays the tier and leaves the deed ACTIVE. The gap comes from the API. A client
-with no API passes `{ gap }` itself, as the release section says of `{ neighbours }`.
-
-Between the two, the name is reserved and the deposit is at risk. A PENDING deed that nobody
-reveals is evicted after `t_evict`, and the eviction pays the deposit to the devfund.
+A registration is two transactions. The commit locks a stake behind a commitment to the name, the
+owner, this account's script, the card and the salt, so nobody reads the name off it. The reveal
+publishes all of that. It spends the commit, splits the gap that covers the name, pays the tier
+and mints the deed. A gap is the registry's record of an empty stretch of keyspace, and every name
+is registered out of one. The gap comes from the API. A client with no API passes `{ covering }`
+itself, as the release section says of `{ neighbours }`. `{ records }` mints a card beside the
+deed.
 
 `planRegistration` builds both halves and measures both before either one is signed. This is not
 a convenience. The commit's change funds the reveal. So a funding amount can leave the commit
@@ -110,32 +115,32 @@ For the same reason, the funding target carries headroom over the exact posting.
 that headroom.
 
 This package signs both halves before it sends the commit, so a refusal at the wallet costs a
-prompt and not a name committed to and unrevealed.
+prompt and not a stake locked for nothing.
 
-The reveal publishes the name, so `register` sends it only once the node shows the commit mined.
-While the commit is unmined, another transaction can still spend its gap. Anyone who reads the
-name from a reveal in the mempool can then race a commit of their own for the same gap and take
-the name.
-`register` asks the node every 2 seconds whether the PENDING deed address holds the commit's
-output. `{ minedPollMs, minedTimeoutMs }` set that pace and the 2-minute limit. A caller that
-submits the halves itself must call `waitForCommit(plan)` between them. Until the reveal is sent,
-such a caller builds no other plan on that registrar, because a plan can take the commit's change
-from the reveal.
+The reveal can spend the commit only `t_commit` DAA after the block that mined it, and `register`
+waits for that. It asks the node every 2 seconds, and `{ minedPollMs, minedTimeoutMs }` set that
+pace and the 2-minute limit. A caller that submits the halves itself must call
+`waitForCommit(plan)` between them. Until the reveal is sent, such a caller builds no other plan on
+that registrar, because a plan can take the commit's change from the reveal.
 
-So `register` takes at least one block, and up to the limit. If the limit passes, `register`
-throws `CommitNotMinedError` and does not send the reveal. Once the commit is mined, a PENDING
-deed holds the name, and `planActivate(name)` finishes the registration. A cancel through
-`{ signal }` during the wait leaves the same state.
+A registry opens at the DAA score `dotk.params.open_daa`. Before the node reports that score,
+`planRegistration`, `register` and `planActivate` throw `RegistrationNotOpenError`, so no commit
+locks its stake early. Every other build works before the opening.
 
-`{ chainThroughMempool: true }` sends the reveal straight after the commit, with no wait. Use it
-only for names that nobody races for, such as a bulk seed.
+### When only the commit lands
 
-The reveal carries no signature. Knowledge of the claim's preimage is its whole authorization. So
-anyone who holds the name and the owner key can finish a registration that half-lands.
-`planActivate(name)` is the door back in. The reveal is the `activate` entrypoint of the deed
-covenant, which is where the method's name comes from. It finds the PENDING deed the commit left,
-rebuilds the reveal on a fresh coin, and hands back a plan to submit. When the node refuses the reveal after the
-commit lands, `register` names it.
+If the wait runs out, `register` throws `CommitNotMinedError` and does not send the reveal. A
+refused reveal and a cancel through `{ signal }` leave the same state: the stake waits at the
+commit. Two calls end it:
+
+- `planActivate(name, { salt })` rebuilds the reveal from the commit on the node and a fresh coin.
+  If the registration had records, pass the same `{ records }`.
+- `planCommitRefund()` returns the stake, less a fee of at most `refund_fee`. It takes the oldest
+  commit that the API lists for this account, or the one that `{ commitment }` names.
+
+Only the salt rebuilds a reveal. The plan carries it as `plan.salt`, and `CommitNotMinedError` as
+`error.salt`. `register` returns no plan, and a closed process loses a random salt. So store a salt
+of your own first, as above, and keep it until the reveal confirms.
 
 ## Ending a registration
 
@@ -149,11 +154,11 @@ A release is not a spend of the deed alone. The deed dies, and the two gaps that
 one. So the transaction takes the predecessor gap, the deed and the successor gap, and it writes a
 single widened gap. Only the deed's seat is signed. The other two seats consent by being present.
 
-Those neighbors have to come from somewhere. A gap's address hashes from its bounds, and nothing
-in the name yields them. A node can therefore make sure that a pair is right, but it can never
+Those neighbors have to come from somewhere. A gap's address hashes from its state, and nothing
+in the name yields it. A node can therefore make sure that a pair is right, but it can never
 find one. `planRelease` takes the pair from the API and proves each gap against the node before it
-builds. A client with no API must pass `{ neighbours }` itself. This package tells such a client
-so, and does not guess.
+builds. A client with no API must pass `{ neighbours }` itself, in the API's own shape. This package
+tells such a client so, and does not guess.
 
 ## Records
 
@@ -171,7 +176,7 @@ await registrar.submit(plan)
 await registrar.saveRecords('alice.k', null) // clear them: sweep, mint nothing
 ```
 
-A mint keeps what it cannot show, on a save and on a transfer with records alike. The live card's
+A mint keeps what it cannot show. The live card's
 opaque values are `{ opaque: '<hex>' }`. The ones under keys the given set does not name are
 carried into the new card. `plan.cards.carried` and `plan.cards.dropped` list them by key, so a
 signing surface can name them. A `sub:` entry is in neither list, because the two subname
@@ -201,13 +206,16 @@ transfer that mints no card over the same card throws nothing, because it writes
 
 A card holds `CARD_VALUE` (0.5 KAS), and it is the spender's to take back. A transfer sweeps the
 account's cards on the name by default, so their value returns with the change.
-`planTransfer(name, to, { records })` mints the new owner's card in the same transaction, as its
-output 1.
 
-`{ sweep: false }` leaves the cards where they are. `planSweep(name?)` and `sweep(name?)` reclaim
-whatever was left, paid for by the cards themselves. A sweep takes what the API lists for the
-account's key (`Dotk.cardsOf`) and the node still holds. A client built with `api: null` can list
-nothing, so it sweeps nothing.
+A transfer to another owner mints no card, and `planTransfer(name, to, { records })` throws
+`TxError` there. Readers ignore a card on a transaction that changes the deed's owner, so the new
+owner saves their own records after the transfer.
+
+`{ sweep: false }` leaves the cards where they are. `planSweep()` and `sweep()` reclaim what was
+left, paid for by the cards themselves, and never a live card. With a name, they take that name's
+cards, the live one included, which deletes the name's records. One sweep takes at most 100 cards,
+so call it again for more. It takes what the API lists for the account's key (`Dotk.cardsOf`) and
+the node still holds. A client built with `api: null` can list nothing, so it sweeps nothing.
 
 `plan.cards.value` is what the cards move beyond the fee. When more comes back than goes out, that
 value is negative. The signer signs a card sweep like an owner seat, by index, so it appears in
@@ -250,8 +258,8 @@ is refused.
 
 `dropSubnames` names each label as the card stores it, so a client can remove a `sub:Bob` that no
 lookup reaches. A drop writes back the set it read, so this package refuses one while nobody can
-say what the live card carries. It refuses one without `records` too, and one on a transfer to
-another owner, because both of those end every subname already.
+say what the live card carries. It refuses one without `records` too, because that plan ends
+every subname already.
 
 Under the name `k` this package refuses a `sub:` entry a save adds or changes. A reader strips one
 `.k` suffix, so no lookup reaches such an entry.
@@ -267,10 +275,8 @@ A transfer that retires a live card this account cannot sweep still plans, becau
 deed ends that card. `saveRecords(name, null)` is how a holder ends a card somebody else seated.
 The node has to prove the card first, so a listing the node refutes leaves nothing to do.
 
-A transfer to another owner carries no `sub:` entry of the live card into the new owner's card.
-That owner mints their own. `planTransfer(name, to, { records })` seats the `sub:` entries
-`records` names and no other, and each one is `added`. A seller who reads the live set and hands
-it back whole strips the `sub:` keys first, or the refused ones throw.
+A transfer to another owner carries no `sub:` entry of the live card. The new owner seats their
+own with a save.
 
 ## What you supply
 
@@ -314,7 +320,9 @@ will not answer it.
 
 To write your own node client instead, implement three methods. Add the optional
 `readyMass()` to price by the node's ready mempool mass, as the fee rules above describe. Without
-it, the fee is the feerate on the fee mass.
+it, the fee is the feerate on the fee mass. Add `daaScore()`, the virtual DAA score, to age a
+coinbase output. A registration needs it, because the registry opens at a score and a reveal waits
+for its commit to age.
 
 ```ts
 interface TxNode {
@@ -322,6 +330,7 @@ interface TxNode {
   feerate(): Promise<number>
   submit(tx: Tx): Promise<string>
   readyMass?(): Promise<bigint | null>
+  daaScore?(): Promise<bigint>
 }
 ```
 
@@ -382,7 +391,7 @@ This package cannot see when the node's view has settled, so call it when you ha
 such as after the transaction shows up or after a minute has passed. The coins of a transaction the node took stay struck, because the
 node lists them until it confirms.
 
-A deed, a gap or a PENDING deed that one of this registrar's submissions spent is refused the same
+A deed, a gap or a commit that one of this registrar's submissions spent is refused the same
 way, until the node confirms that transaction, and `deedOf` refuses it too. A registrar remembers
 what it spent for its lifetime. If the node dropped a transaction it took, a new `Registrar` reads
 the wallet afresh.
@@ -404,6 +413,10 @@ it:
 
 A transfer moves nothing else, so the fee is the whole cost. With cards,
 `plan.cards.value` is the rest, and you can recover it.
+
+A `Registrar` holds every plan to what its kind can take from the payer beyond that fee. A commit
+takes the stake. A reveal takes the tier, the bond, a gap value and the card, less the stake. A
+transfer takes the card it mints, and a release and a refund take nothing.
 
 `assemble` pays at most `OVERPAY_CEILING_SOMPI`, 0.08 KAS, above what its own transaction requires.
 That excess is change folded into the fee. A coin whose change cannot pay for its own storage mass
@@ -446,8 +459,7 @@ so this package never takes it for them.
 
 A co-present input, and not a signature, approves a deed held under a script-hash or covenant-id
 owner, and this version does not build that shape. It will not hand a name _to_ one either.
-`activate` cannot mint those schemes, so a transfer is the only way into them. The recipient of
-such a transfer holds a name no shipped tool can move again.
+The recipient of such a transfer holds a name no shipped tool can move again.
 
 This package refuses a wallet that cannot sign the owner's scheme before it builds a transaction,
 instead of at the prompt. A schnorr signature over an ECDSA-owned deed is a well-formed 65 bytes.
@@ -461,7 +473,7 @@ sighash, so nothing commits to such an output. Any party who can win the resulti
 rewrites where that output goes.
 
 That shape is reachable, because not every registry transaction carries a signature of its own. A
-`split`, an `activate` and an exit can all satisfy the covenants with none.
+reveal and an exit can both satisfy the covenants with none.
 
 One `SIGHASH_ALL` input fixes every output in place. That input is a funding coin, or a card the
 transfer sweeps, and a `Registrar` transfer always has one. The refusal is therefore aimed at a
@@ -479,12 +491,9 @@ implementation's answers for the same deed, funding and feerate. Each case cover
 - The transaction id.
 - The digest a signature over each input commits to, in both flavors.
 
-The same cases run again for a transfer that carries cards and for an exit merge.
-
-A registration is replayed as the pair it is, with each half built on the other. Those cases cover
-the signature scripts, the outputs, what each half must be funded by and what each one costs.
-Alongside them come the fee table, the rejection taxonomy, KIP-9's storage mass and the script an
-address pays to.
+The cases cover a commit, a reveal, a refund, a transfer and an exit merge, with cards and without
+them. Alongside them come the signature script of every entrypoint, the payer limit of each kind,
+the fee table, the rejection taxonomy, KIP-9's storage mass and the script an address pays to.
 
 There is no second implementation of the covenant rules here. There is only a second
 implementation of the encoding. The tests exist so the two can only agree or fail.
@@ -510,7 +519,7 @@ the test either. `AGENTS.md` says how to run it.
 
 Everything this package throws extends `DotkError` from `@dotk/sdk`, given input of the types its
 signatures declare. Its own classes, the first
-eight rows, extend `TxError`. The read client's own classes reach you unchanged, and a `catch` of
+nine rows, extend `TxError`. The read client's own classes reach you unchanged, and a `catch` of
 `TxError` does not cover them, so a `catch` of `DotkError` is the one that covers everything.
 
 | Error                      | When                                                                                                                                                                               |
@@ -521,7 +530,8 @@ eight rows, extend `TxError`. The read client's own classes reach you unchanged,
 | `MassCeilingError`         | a node will not carry the transaction, over one of the three mass caps. `dimension`                                                                                                |
 | `SigningError`             | the wallet's answer is not one this package can use                                                                                                                                |
 | `SubmitError`              | the node refused the transaction. `verdict` says whether a retry can help                                                                                                          |
-| `CommitNotMinedError`      | the node did not show a registration's commit mined in time, so this package held the reveal back. `nameOf`, `commit`, `timeoutMs`                                                 |
+| `CommitNotMinedError`      | the node did not show a registration's commit mined and aged in time, so this package held the reveal back. `nameOf`, `commit`, `salt`, `timeoutMs`                                |
+| `RegistrationNotOpenError` | the registry does not accept a registration yet. `openDaa`, `virtualDaa`                                                                                                           |
 | `UndecodableCardError`     | a live card's blob is not a record set, and a save would wipe what it cannot read                                                                                                  |
 | `NodeError`                | `@dotk/sdk`'s: the node could not be reached, or refused the call before it had an opinion                                                                                         |
 | `TimeoutError`             | `@dotk/sdk`'s: a call outlived `timeoutMs`                                                                                                                                         |

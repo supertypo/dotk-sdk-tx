@@ -13,9 +13,27 @@ jobs:
         with:
           node-version: '22'
           cache: npm
-      # The lockfile resolves @dotk/sdk from the registry. A working tree may link a sibling
-      # clone instead, and that link never reaches this workflow.
-      - run: npm ci
+      # A branch can need an @dotk/sdk that is not published yet, so it builds against the same
+      # branch of @dotk/sdk where one exists. main, a tag and a pull request into main keep the
+      # copy from the registry, so a release is checked against what an integrator installs.
+      # A plain `npm ci` fails while the range names a version that the registry does not carry.
+      - name: Install, with the same branch of @dotk/sdk
+        run: |
+          branch=""
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "${GITHUB_REF#refs/heads/}" != "$GITHUB_REF" ] && [ "$GITHUB_REF_NAME" != main ]; then
+            branch="$GITHUB_REF_NAME"
+          elif [ "$GITHUB_EVENT_NAME" = pull_request ] && [ "$GITHUB_BASE_REF" != main ]; then
+            branch="$GITHUB_HEAD_REF"
+          fi
+          if [ -n "$branch" ] && git ls-remote --exit-code --heads https://github.com/supertypo/dotk-sdk.git "$branch" > /dev/null; then
+            git clone --depth 1 --branch "$branch" https://github.com/supertypo/dotk-sdk.git ../sdk
+            (cd ../sdk && npm ci && npm run build)
+            npm install --no-save ../sdk
+            echo "@dotk/sdk from its branch $branch"
+          else
+            npm ci
+            echo "@dotk/sdk from the registry"
+          fi
       - run: npm run lint
       - run: npm run typecheck
       - run: npm run format:check

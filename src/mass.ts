@@ -92,8 +92,8 @@ export function relayMinimumFee(feeMass: bigint): bigint {
   return fee === 0n ? MINIMUM_RELAY_FEE_SOMPI_PER_KG : fee
 }
 
-/** The mass a registration's two halves rank by in a full block, with room for the change. */
-const REGISTRATION_FULL_BLOCK_GRAMS = 150_000
+/** The mass a registration's two halves rank by in a full block, with a card and with room for the change. */
+const REGISTRATION_FULL_BLOCK_GRAMS = 350_000
 
 /**
  * Headroom a registration's funding takes beyond its fixed buffer while blocks are full, so the

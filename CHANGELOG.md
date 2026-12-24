@@ -2,6 +2,38 @@
 
 The record starts at 1.2.0.
 
+## 3.0.0
+
+This version builds on the new dotk registry, which holds every name of the one that version 2
+builds on. Upgrade `@dotk/sdk` and `@dotk/sdk-tx` together. It carries testnet-10, and mainnet
+follows when its registry exists. To release a deed or sweep a card on the earlier registry, stay
+on version 2 and point `api` at the host that serves it.
+
+To upgrade from version 2:
+
+- A registration is a salted commit and a reveal that mints the deed. No PENDING deed stands
+  between them, and nobody can evict anything. Store a salt of your own and pass it to `register`
+  as `{ salt }`. `planActivate` requires `{ salt }`, and `CommitNotMinedError` carries it.
+- The reveal waits until the commit aged `t_commit`, so `chainThroughMempool` is removed. The wait
+  reads the chain's DAA score, so your own `TxNode` needs `daaScore()` for a registration. Both
+  bundled adapters have it.
+- `{ gap }` becomes `{ covering }`, and `{ neighbours }` takes `predecessor` and `successor`. Both
+  take a gap as the API serves it, and the node proves it.
+- A transfer to another owner mints no card, and `records` throws there, because readers ignore a
+  card on a transaction that changes the owner. The new owner saves their own records afterwards.
+- `planSweep()` and `sweep()` without a name leave live cards in place, because a sweep of one
+  deletes the records of its name. With a name, they take its live card too. One sweep takes at
+  most 100 cards.
+- `splitIntent`, `activateIntent` and `widenedGapState` are removed. `commitIntent` and
+  `registerIntent` build a registration, and `Gap` holds a `state` and a `utxo`.
+
+New:
+
+- `planCommitRefund()` and `refund()` take back the stake of a commit that no reveal spent.
+- `{ records }` on a registration mints a card beside the deed.
+- `RegistrationNotOpenError` refuses a registration before the DAA score `params.open_daa`.
+- Every plan is held to what its kind can take from the payer, with `ceiling` and `checkCeiling`.
+
 ## 2.1.0
 
 - A fee carries no margin. It pays exactly what the node requires, about 4.8% less than before.

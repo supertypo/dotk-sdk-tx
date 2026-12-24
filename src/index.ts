@@ -3,13 +3,19 @@ export type { ConnectOptions } from './wrpc.js'
 export { Registrar, DEFAULT_COMMIT_MINED_POLL_MS, DEFAULT_COMMIT_MINED_TIMEOUT_MS } from './registrar.js'
 export { mergeRecords } from './records.js'
 export type { DroppedSubname, MergedRecords, MergeOptions, PlannedSubname } from './records.js'
-export { activateIntent, splitIntent } from './register.js'
-export type { ActivatePlan, Pending, SplitPlan } from './register.js'
-export { releaseIntent, widenedGapState } from './release.js'
-export type { Gap, ReleasePlan } from './release.js'
+export { commitIntent, commitStateOf, refundAtFeerate, registerIntent, revealCommitment } from './register.js'
+export type { CommitUtxo, Reveal } from './register.js'
+export { releaseIntent } from './release.js'
+export type { ReleasePlan } from './release.js'
+export type { Gap } from './gap.js'
+export { ceiling, checkCeiling } from './ceiling.js'
+export type { Kind } from './ceiling.js'
 export type {
+  ActivateOptions,
   ActivationPlanned,
   CommitWaitOptions,
+  RefundOptions,
+  RefundPlanned,
   RecordsOptions,
   RegistrarOptions,
   RegisterOptions,
@@ -73,6 +79,7 @@ export { Script, scriptNumber } from './script.js'
 export {
   TxError,
   CommitNotMinedError,
+  RegistrationNotOpenError,
   InsufficientFundingError,
   FeeCeilingError,
   MassCeilingError,

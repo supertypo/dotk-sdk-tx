@@ -1,79 +1,31 @@
-import { Dotk, encodeActiveDeedState, fromHex, hex32, toHex } from '@dotk/sdk'
 import type { NodeCallOptions } from '@dotk/sdk'
 import { describe, expect, it } from 'vitest'
-import { assemble } from '../src/assemble.js'
-import type { SpendableUtxo } from '../src/ports.js'
-import { transferIntent } from '../src/transfer.js'
 import { toSafeJson, type Tx } from '../src/tx.js'
 import { txNodeOverWasm, txNodeOverWrpc, nodesOver, nodesOverWrpc, toRpcTransaction } from '../src/adapters.js'
 import { encodeRequest, nodeOver, type WrpcJson } from '../src/wrpc.js'
-import { readyMassOf, vectors } from './vectors.js'
+import { plainTransfer, rebuild } from './replay.js'
 
-const dotk = new Dotk({ api: null, network: 'testnet-10' })
-const registry = dotk.protocol
-
-function rebuild(c: (typeof vectors.transferAssembly)[number]) {
-  const padded = new Uint8Array(32)
-  padded.set(new TextEncoder().encode(c.name))
-  const state = encodeActiveDeedState(fromHex(dotk.keyOf(c.name)), c.ownerType, hex32(c.owner, 'owner'), padded)
-  const plan = transferIntent(
-    registry,
-    registry.deedAbi,
-    {
-      state: { key: dotk.keyOf(c.name), ownerType: c.ownerType, owner: c.owner, name: c.name },
-      utxo: {
-        outpoint: { transactionId: c.deedOutpoint[0], index: c.deedOutpoint[1] },
-        amount: BigInt(registry.params.bond),
-        scriptPublicKey: toHex(registry.deed.scriptPublicKey(state)),
-        scriptVersion: 0,
-        blockDaaScore: 0n,
-        isCoinbase: false,
-        covenantId: registry.registryCovenantId,
-      },
-    },
-    c.newOwnerType,
-    c.newOwner
-  )
-  const funding: SpendableUtxo[] = c.funding.map(([txid, index, value]) => ({
-    outpoint: { transactionId: txid, index },
-    amount: BigInt(value),
-    scriptPublicKey: c.fundingSpk,
-    scriptVersion: 0,
-    blockDaaScore: 0n,
-    isCoinbase: false,
-  }))
-  return assemble(plan.base, {
-    funding,
-    changeScriptPublicKey: c.changeSpk,
-    feerate: c.feerate,
-    readyMass: readyMassOf(c),
-    requiredFunding: 0n,
-  }).tx
-}
+const transfer = rebuild(plainTransfer).tx
 
 /**
  * The node takes a different shape from the one a wallet is handed, and this is the only thing
- * that holds this package's copy of it to the node's own serialization. A field out of place is
+ * that holds this package's copy of it to the node's own serialization, with the corpus replay in
+ * `assembly.test.ts`. A field out of place is
  * a transaction the node will not parse, which is a failure with nothing to read in it.
  */
 describe('the transaction a node is submitted', () => {
   // Compared through the encoder that ships, because that is where amounts become JSON.
   const asSent = (tx: Tx) => JSON.parse(encodeRequest(1, 'submitTransaction', toRpcTransaction(tx))).params
 
-  it.each(vectors.transferAssembly)('$name serializes as the corpus holds it for the rpc', (c) => {
-    expect(asSent(rebuild(c))).toEqual(JSON.parse(c.rpcJson))
-  })
-
   it('writes an amount larger than a double can hold without rounding it', () => {
     // The signature commits to the exact value, so a rounded one is refused as a bad signature
     // with nothing naming the cause.
-    const tx = rebuild(vectors.transferAssembly[0]!)
-    const huge = { ...tx, outputs: [{ ...tx.outputs[0]!, value: 9_007_199_254_740_993n }] }
+    const huge = { ...transfer, outputs: [{ ...transfer.outputs[0]!, value: 9_007_199_254_740_993n }] }
     expect(encodeRequest(1, 'submitTransaction', toRpcTransaction(huge))).toContain('9007199254740993')
   })
 
   it('carries the storage mass under both names the node accepts', () => {
-    const rpc = asSent(rebuild(vectors.transferAssembly[0]!)) as Record<string, unknown>
+    const rpc = asSent(transfer) as Record<string, unknown>
     expect(rpc['storageMass']).toBe(0)
     expect(rpc['mass']).toBe(0)
   })
@@ -81,7 +33,7 @@ describe('the transaction a node is submitted', () => {
   it('is not the body a wallet is handed', () => {
     // Two shapes of one transaction: the wallet's carries an id and string amounts, the node's
     // carries verboseData slots and numbers. Conflating them is the mistake this guards.
-    const rpc = asSent(rebuild(vectors.transferAssembly[0]!)) as Record<string, unknown>
+    const rpc = asSent(transfer) as Record<string, unknown>
     expect(rpc['id']).toBeUndefined()
     expect((rpc['outputs'] as { value: unknown }[])[0]!.value).toBeTypeOf('number')
   })
@@ -252,10 +204,27 @@ describe('the same coin through either client', () => {
   it('submits the body the wallet signed, not the rpc shape', async () => {
     // The wasm SDK builds its own `Transaction` from this, so it takes the safe JSON. wRPC does
     // not, so it takes an `RpcTransaction`. Sending either shape to the other is a parse error.
-    const tx = rebuild(vectors.transferAssembly[0]!)
-    await txNodeOverWasm(wasmClient).submit(tx)
-    expect(submitted).toEqual(JSON.parse(toSafeJson(tx)))
-    expect(submitted).not.toEqual(toRpcTransaction(tx))
+    await txNodeOverWasm(wasmClient).submit(transfer)
+    expect(submitted).toEqual(JSON.parse(toSafeJson(transfer)))
+    expect(submitted).not.toEqual(toRpcTransaction(transfer))
+  })
+})
+
+describe('the virtual DAA score', () => {
+  it('reads it through either client, and refuses an answer without it', async () => {
+    const info: { virtualDaaScore?: number } = { virtualDaaScore: 123 }
+    const over = [
+      txNodeOverWrpc(async () => info),
+      txNodeOverWasm({
+        getUtxosByAddresses: async () => ({ entries: [] }),
+        getFeeEstimate: async () => ({}),
+        submitTransaction: async () => null,
+        getServerInfo: async () => info,
+      }),
+    ]
+    for (const node of over) expect(await node.daaScore!()).toBe(123n)
+    delete info.virtualDaaScore
+    for (const node of over) await expect(node.daaScore!()).rejects.toThrow(/without a virtual DAA score/)
   })
 })
 

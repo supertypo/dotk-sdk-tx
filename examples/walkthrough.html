@@ -114,9 +114,10 @@
       <a href="https://www.npmjs.com/package/@dotk/sdk-tx">the package</a>, and copy what you need.
     </p>
     <p>
-      The figures are real. They come from a plan this package built against mainnet's deployment, for the five-letter
-      name <code>alice.k</code>, at the fee floor a node relays at. Your own numbers move with the name's length, with
-      the node's feerate, with how full its mempool is and with the coins the wallet holds. A sompi is 1e-8 KAS.
+      The figures are real. They come from a plan this package built against testnet-10's deployment, for the
+      five-letter name <code>alice.k</code>, at the fee floor a node relays at. Your own numbers move with the name's
+      length, with the node's feerate, with how full its mempool is and with the coins the wallet holds. A sompi is 1e-8
+      KAS.
     </p>
 
     <nav>
@@ -124,7 +125,7 @@
       <ol>
         <li><a href="#wiring">What you wire up</a></li>
         <li><a href="#register">Register a name</a></li>
-        <li><a href="#activate">Finish a half-landed registration</a></li>
+        <li><a href="#activate">Finish a half-landed registration, or take its stake back</a></li>
         <li><a href="#records">Save records</a></li>
         <li><a href="#subnames">Point a subname at an address</a></li>
         <li><a href="#transfer">Hand a name over</a></li>
@@ -148,10 +149,10 @@ import { Registrar, nodesOver } from '@dotk/sdk-tx'
 
 // One connected wasm RpcClient gives both halves. Reading and writing ask different
 // things of a node, so they are two objects.
-const { read, tx } = nodesOver(rpcClient, 'mainnet')
+const { read, tx } = nodesOver(rpcClient, 'testnet-10')
 
-const dotk = new Dotk({ node: read }) // an unqualified client addresses mainnet
-const address = 'kaspa:qp8n2k7uklxq4aegau7vawtptkgxsja4kt99lpv6krctwpq8tpc6547zhh9u4'
+const dotk = new Dotk({ network: 'testnet-10', node: read })
+const address = 'kaspatest:qp8n2k7uklxq4aegau7vawtptkgxsja4kt99lpv6krctwpq8tpc655cyvcmd3'
 const account = { address, ...dotk.ownerOf(address) }
 // account.ownerType  0
 // account.owner      '4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa'
@@ -179,7 +180,7 @@ const signer = {
       </figure>
       <p>
         Without a wasm client, <code>nodesOverWrpc(call, network)</code> takes any transport, and
-        <code>WrpcJson.connect('ws://your-node:18110')</code> is a client of this package's own. A node must run with
+        <code>WrpcJson.connect('ws://your-node:18210')</code> is a client of this package's own. A node must run with
         <code>--rpclisten-json</code> to answer that one, and it must be new enough to report covenant ids.
       </p>
     </section>
@@ -187,31 +188,29 @@ const signer = {
     <section id="register">
       <h2>Register a name</h2>
       <p>
-        A registration is two transactions. The commit splits the gap that covers the name and writes a PENDING deed
-        holding the bond and the deposit. The reveal spends that deed, pays the tier to the devfund and leaves the deed
-        ACTIVE.
+        A registration is two transactions. The commit locks a stake behind a salted commitment, so it hides the name.
+        The reveal spends the commit once it aged <code>t_commit</code>, 100 DAA or about ten seconds. It splits the gap
+        that covers the name, mints the deed and pays the tier to the devfund.
       </p>
       <figure>
         <pre>
-const plan = await registrar.planRegistration('alice.k')
+const salt = randomHex32() // 32 random bytes of your own, stored before anything is sent
+const plan = await registrar.planRegistration('alice.k', { salt })
 
 // plan.name     'alice'
-// plan.deed     'kaspa:pq6ekafamup9ndgc09a5x0y2mc45n827x4mk0t4l63rg6jrnlz8c7hhus4lwv'
+// plan.deed     'kaspatest:pznhvjl4mj2meglhz42vfxa7rdse99cc96ua0754qjlm56w0adp67tzwwatzf'
 // plan.tier     3_800_000_000n   38 KAS to the devfund, by the name's length
-// plan.locked     200_000_000n   2 KAS, the bond and the gap value, both refunded by a release
-// plan.fee          4_540_600n   0.0454 KAS, the two network fees together
-// plan.commit.assembled.fee  2_858_800n
-// plan.reveal.assembled.fee  1_681_800n
+// plan.locked     100_000_000n   1 KAS, the bond and the gap value, both refunded by a release
+// plan.fee          3_389_800n   0.0339 KAS, the two network fees together
+// plan.commit.assembled.fee    312_300n
+// plan.reveal.assembled.fee  3_077_500n
 
 // Show the tier, the locked value and the fee. Then register it. This plans again and
-// takes both signatures. It sends the commit, waits until the node shows it mined, and
-// only then sends the reveal.
-const { commit, reveal } = await registrar.register('alice.k')
+// takes both signatures. It sends the commit, waits until the node shows it mined and
+// aged, and only then sends the reveal.
+const { commit, reveal } = await registrar.register('alice.k', { salt })
 // the user signs here: the commit's funding coin, prompt 1 of 2
-// the user signs here: the reveal's funding coin, prompt 2 of 2
-
-// commit  '0ece236c9bd4f6f9aadf13e9af582d6b4b5c17911f44afe7de445a75c8708b37'
-// reveal  '20107cff528aeb9b35f79aa59007ed8655f5d4008cfd752b0bec4a6cb5d36f47'</pre>
+// the user signs here: the reveal's funding coin, prompt 2 of 2</pre>
       </figure>
       <p>
         Both halves are built and measured before either one is signed, because the commit's change funds the reveal. A
@@ -220,46 +219,52 @@ const { commit, reveal } = await registrar.register('alice.k')
         prompt and not a name committed to and unrevealed.
       </p>
       <p>
-        Between the two halves the name is reserved and the deposit is at risk. A PENDING deed that nobody reveals can
-        be evicted after <code>t_evict</code>, 3000 DAA, which is about five minutes. The deposit goes to whoever evicts
-        it.
+        The commit reserves nothing, because nobody can read the name off it. Before the chain reaches the DAA score
+        <code>dotk.params.open_daa</code>, a plan throws <code>RegistrationNotOpenError</code> and nothing is locked.
       </p>
       <p>Price it before you build, and make sure that the name is free, both through the read client:</p>
       <figure>
         <pre>
 await dotk.available('alice.k') // true
 dotk.quote('alice.k')
-// { name: 'alice', fee: 3800000000, bond: 100000000, deposit: 3600000000,
-//   gapValue: 100000000, lockedValue: 200000000, totalToFund: 4000000000 }</pre>
+// { name: 'alice', fee: 3800000000, bond: 50000000, commitStake: 3800000000,
+//   gapValue: 50000000, lockedValue: 100000000, totalToFund: 3900000000 }</pre>
       </figure>
       <p>
-        <code>totalToFund</code> is what the wallet must hold, 40 KAS, with the network fee left out. The deposit comes
-        back on the reveal, so what has to be on hand is the larger of the deposit and the tier, never their sum.
+        <code>totalToFund</code> is what the wallet must hold, 39 KAS, with the network fee left out. The reveal spends
+        the stake into the tier and the locked value, so the stake is never on top of them.
       </p>
     </section>
 
     <section id="activate">
-      <h2>Finish a half-landed registration</h2>
+      <h2>Finish a half-landed registration, or take its stake back</h2>
       <p>
-        If the commit lands and the node refuses the reveal, the name is reserved and nothing owns it yet.
-        <code>register</code> says so and names the way back in. The reveal carries no signature of its own, so this
-        account can rebuild it on a fresh coin.
+        If the commit lands and the reveal does not, the stake waits at the commit. <code>register</code> says so and
+        names the way back in. The salt rebuilds the reveal on a fresh coin, with the same <code>records</code> where
+        the registration had any.
       </p>
       <figure>
         <pre>
-const plan = await registrar.planActivate('alice.k')
+const plan = await registrar.planActivate('alice.k', { salt })
 
-// plan.deed  'kaspa:pq6ekafamup9ndgc09a5x0y2mc45n827x4mk0t4l63rg6jrnlz8c7hhus4lwv'
+// plan.deed  'kaspatest:pznhvjl4mj2meglhz42vfxa7rdse99cc96ua0754qjlm56w0adp67tzwwatzf'
 // plan.tier  3_800_000_000n
-// plan.fee       1_681_800n
+// plan.fee       3_077_500n
 
 const txid = await registrar.submit(plan)
-// the user signs here: the funding coin alone. Knowledge of the claim authorizes the rest.</pre>
+// the user signs here: the funding coin alone. The salt authorizes the rest.</pre>
       </figure>
-      <p>
-        The PENDING deed is found by deriving its address and reading the chain, so this works from any machine that
-        holds the name and the owner key.
-      </p>
+      <p>Without the salt, or without the wish to go on, the refund returns the stake:</p>
+      <figure>
+        <pre>
+const plan = await registrar.planCommitRefund()
+
+// plan.returned  3_799_477_500n   the stake, less the fee
+// plan.fee             522_500n   at most dotk.params.refund_fee, 0.1 KAS
+
+const txid = await registrar.submit(plan)
+// the user signs here: the coin at input 1</pre>
+      </figure>
     </section>
 
     <section id="records">
@@ -277,13 +282,13 @@ const plan = await registrar.planRecords('alice.k', {
   primary: true,
 })
 
-// plan.fee                  1_932_500n   0.0193 KAS
+// plan.fee                  1_696_200n   0.0170 KAS
 // plan.cards.minted         true
 // plan.cards.swept          1            the live card, and its 0.5 KAS, come back
 // plan.cards.value          0n           one card out, one card in
 // plan.cards.carried        []           opaque values the new card keeps
 // plan.cards.dropped        []           opaque values the given set replaced
-// plan.cards.subnames       [{ label: 'bob', address: 'kaspa:qq789twm…', change: 'unchanged' }]
+// plan.cards.subnames       [{ label: 'bob', address: 'kaspatest:qzvfczmk…', change: 'unchanged' }]
 // plan.cards.subnamesDropped []
 // plan.cards.cardRead       true         this package read the live card
 // plan.cards.complete       true         the set was merged over what the card holds
@@ -303,11 +308,11 @@ const txid = await registrar.submit(plan)
 const txid = await registrar.saveRecords('alice.k', null)
 // the user signs here
 
-// plan.fee                   1_870_200n
+// plan.fee                   1_633_900n
 // plan.cards.minted          false
 // plan.cards.swept           1
 // plan.cards.value        -50_000_000n   more comes back than goes out, so it is negative
-// plan.cards.subnamesDropped [{ label: 'bob', address: 'kaspa:qq789twm…' }]</pre>
+// plan.cards.subnamesDropped [{ label: 'bob', address: 'kaspatest:qzvfczmk…' }]</pre>
       </figure>
       <p>
         <code>cardRead: false</code> means this package could not read the live card, through a missing API, a name the
@@ -327,17 +332,17 @@ const txid = await registrar.saveRecords('alice.k', null)
         <pre>
 import { ownerOfParsed, parseAddress, subnameKey, subnameValue } from '@dotk/sdk'
 
-const payee = 'kaspa:qqkqkl8e2vj2qlg98x9jgqt5msxzhezym943tx4xclmmrengdqyezj4f6urkg'
+const payee = 'kaspatest:qqkqkl8e2vj2qlg98x9jgqt5msxzhezym943tx4xclmmrengdqyeznn0pna8v'
 const { ownerType, owner } = ownerOfParsed(parseAddress(payee, dotk.prefix))
 
 const plan = await registrar.planRecords('alice.k', {
   [subnameKey('pay')]: subnameValue(ownerType, owner),
 })
 
-// plan.fee  1_931_600n
+// plan.fee  1_695_300n
 // plan.cards.subnames
-//   [{ label: 'bob', address: 'kaspa:qq789twm…', change: 'unchanged' },
-//    { label: 'pay', address: 'kaspa:qqkqkl8e…', change: 'added' }]
+//   [{ label: 'bob', address: 'kaspatest:qzvfczmk…', change: 'unchanged' },
+//    { label: 'pay', address: 'kaspatest:qqkqkl8e…', change: 'added' }]
 
 const txid = await registrar.submit(plan)
 // the user signs here</pre>
@@ -354,7 +359,7 @@ const txid = await registrar.submit(plan)
       <figure>
         <pre>
 const plan = await registrar.planRecords('alice.k', { url: 'https://alice.example' }, { dropSubnames: ['bob'] })
-// plan.cards.subnamesDropped  [{ label: 'bob', address: 'kaspa:qq789twm…' }]</pre>
+// plan.cards.subnamesDropped  [{ label: 'bob', address: 'kaspatest:qzvfczmk…' }]</pre>
       </figure>
       <p>
         A transfer retires the card, so it ends every subname on it. Three plans do that: a transfer that mints no card,
@@ -370,36 +375,35 @@ const plan = await registrar.planRecords('alice.k', { url: 'https://alice.exampl
       </p>
       <figure>
         <pre>
-const to = 'kaspa:qprx6l72u437tjcf5rgcwza4sq6ysprp0pu6zj2feu3zshcm4cljwzyxcndsc'
+const to = 'kaspatest:qprx6l72u437tjcf5rgcwza4sq6ysprp0pu6zj2feu3zshcm4cljwrzqrunpu'
 const plan = await registrar.planTransfer('alice.k', to)
 
-// plan.recipient  'kaspa:qprx6l72…'   what the person typed. Show this one.
-// plan.fromDeed   'kaspa:pq6ekafa…'   where the deed sits now
-// plan.toDeed     'kaspa:ppdqvw76…'   where it sits once this confirms
-// plan.fee          1_870_200n
+// plan.recipient  'kaspatest:qprx6l72…'   what the person typed. Show this one.
+// plan.fromDeed   'kaspatest:pznhvjl4…'   where the deed sits now
+// plan.toDeed     'kaspatest:pz6ru96t…'   where it sits once this confirms
+// plan.fee          1_633_900n
 // plan.cards.swept  1
 // plan.cards.value  -50_000_000n      the card's 0.5 KAS returns with the change
-// plan.cards.subnamesDropped  [{ label: 'bob', address: 'kaspa:qq789twm…' }]
+// plan.cards.subnamesDropped  [{ label: 'bob', address: 'kaspatest:qzvfczmk…' }]
 
 const txid = await registrar.submit(plan)
 // the user signs here: the deed at input 0, the card at input 1, the coin at input 2
 
-// txid  'e78d2707444f9d3606c7c8d174d956683bf96cdf9fcc59556856f337d5fc4f68'</pre>
+// txid  'e467470d50aa7a0db9b710d7a6d76211da6b777c4dcc8d131e81be29c044e688'</pre>
       </figure>
       <p>
         Show <code>recipient</code> to the person. <code>fromDeed</code> and <code>toDeed</code> are script addresses
         that a reader cannot check against anything they know.
       </p>
-      <p>Two options change what rides along:</p>
+      <p>
+        The transfer mints no card, because readers ignore a card on a transaction that changes the owner. The new owner
+        saves their own records afterwards. One option changes what rides along:
+      </p>
       <figure>
         <pre>
-// Mint the new owner's card in the same transaction. Every sub: entry it carries is `added`.
-await registrar.planTransfer('alice.k', to, { records: { url: 'https://bob.example' } })
-// plan.fee  1_925_400n, plan.cards.minted true
-
 // Leave this account's cards where they are, for a later sweep.
 await registrar.planTransfer('alice.k', to, { sweep: false })
-// plan.fee  1_646_700n, plan.cards.swept 0, ownerSigInputs [0], fundingInputs [1]</pre>
+// plan.fee  1_410_400n, plan.cards.swept 0, ownerSigInputs [0], fundingInputs [1]</pre>
       </figure>
       <p>
         <code>transfer(name, to)</code> plans, signs and sends in one call, for a screen that shows nothing in between.
@@ -417,18 +421,18 @@ await registrar.planTransfer('alice.k', to, { sweep: false })
         <pre>
 const plan = await registrar.planRelease('alice.k')
 
-// plan.fromDeed   'kaspa:pq6ekafa…'
-// plan.fee          4_924_000n   0.0492 KAS, the largest of these transactions
-// plan.returned   195_076_000n   1.951 KAS, the bond and the gap value, less the fee
+// plan.fromDeed   'kaspatest:pznhvjl4…'
+// plan.fee          5_067_800n   0.0507 KAS, the largest of these transactions
+// plan.returned    94_932_200n   0.949 KAS, the bond and the gap value, less the fee
 
 const txid = await registrar.submit(plan)
 // the user signs here: the deed at input 1, and the coin at input 3</pre>
       </figure>
       <p>
         Show <code>returned</code>, because it is what the balance changes by. The two flanking gaps come from the API
-        and each one is proved against the node before the build. A gap's address hashes from its bounds, and nothing in
-        the name yields them, so a node can confirm a pair but never find one. A client with no API passes them itself
-        as <code>{ neighbours }</code>.
+        and each one is proved against the node before the build. A gap's address hashes from its state, and nothing in
+        the name yields it, so a node can confirm a pair but never find one. A client with no API passes them itself as
+        <code>{ neighbours }</code>.
       </p>
     </section>
 
@@ -531,7 +535,11 @@ try {
         </tr>
         <tr>
           <td><code>CommitNotMinedError</code></td>
-          <td>a registration's commit was sent but not mined in time, so the reveal was not sent</td>
+          <td>a registration's commit was sent but not mined and aged in time, so the reveal was not sent</td>
+        </tr>
+        <tr>
+          <td><code>RegistrationNotOpenError</code></td>
+          <td>the chain did not reach the DAA score that registrations open at</td>
         </tr>
         <tr>
           <td><code>SubmitError</code></td>

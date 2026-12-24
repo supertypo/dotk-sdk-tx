@@ -1,7 +1,7 @@
 // The places this package restates something the reference implementation decides. Each is a second copy of a
 // rule, and each is held to the first by the corpus rather than by a reading of it.
 
-import { Dotk, encodeGapState, fromHex, hex32, ownerAddress, prefixFor, toHex } from '@dotk/sdk'
+import { prefixFor, toHex } from '@dotk/sdk'
 import { describe, expect, it } from 'vitest'
 import { MassCeilingError } from '../src/errors.js'
 import { classify } from '../src/reject.js'
@@ -17,9 +17,8 @@ import {
   TRANSIENT_COFACTOR,
 } from '../src/mass.js'
 import { emptyTx } from '../src/tx.js'
+import { dotk, registry } from './replay.js'
 import { vectors } from './vectors.js'
-
-const dotk = new Dotk({ api: null, network: 'testnet-10' })
 
 describe('the registration fee', () => {
   it.each(vectors.feeForName)('$name costs $fee', ({ name, fee }) => {
@@ -33,10 +32,10 @@ describe('the registration fee', () => {
       name: 'kaspa',
       fee: p.fee_5plus,
       bond: p.bond,
-      deposit: p.deposit,
+      commitStake: p.commit_stake,
       gapValue: p.gap_value,
       lockedValue: p.bond + p.gap_value,
-      totalToFund: p.bond + p.gap_value + Math.max(p.fee_5plus, p.deposit),
+      totalToFund: Math.max(p.bond + p.gap_value + p.fee_5plus, p.commit_stake),
     })
   })
 })
@@ -136,41 +135,15 @@ describe('KIP-9 storage mass', () => {
 })
 
 /**
- * Where a name lands and where a gap sits, against the corpus rather than against this package's
- * own derivation. A fake node that serves a deed at a drifted address makes every registrar test
- * agree with the drift, so these rows are what pins the derivation.
+ * Where a name lands, against the corpus rather than against this package's own derivation. A fake
+ * node that serves a deed at a drifted address makes every registrar test agree with the drift.
  */
-describe('the addresses the corpus pins', () => {
-  // The rows belong to the corpus's own registry. A row for another network carries that
-  // network's prefix over this registry's templates, which is what the reference computed.
-  const corpusDotk = new Dotk({ api: null, network: vectors.manifest.network })
-  const registry = corpusDotk.protocol
-  const deeds = vectors.deedAddress
-  const gaps = vectors.gapAddress
-  const owners = vectors.owner
-
-  it('has rows to replay', () => {
-    expect(deeds.length).toBeGreaterThan(0)
-    expect(gaps.length).toBeGreaterThan(0)
-    expect(owners.length).toBeGreaterThan(0)
-  })
-
-  it.each(deeds)('derives the deed address of $name under scheme $ownerType on $network', (row) => {
-    const state = { key: corpusDotk.keyOf(row.name), ownerType: row.ownerType, owner: row.owner, name: row.name }
+describe('the deed addresses the corpus pins', () => {
+  // A row for another network carries that network's prefix over this registry's templates.
+  it.each(vectors.deedAddress)('$name under scheme $ownerType on $network', (row) => {
+    const state = { key: dotk.keyOf(row.name), ownerType: row.ownerType, owner: row.owner, name: row.name }
     expect(toHex(stateBytes(state))).toBe(row.state)
-    expect(registry.deed.address(prefixFor(row.network), stateBytes(state)).text).toBe(row.address)
-    if (row.network === vectors.manifest.network) expect(deedAddressOfState(registry, state)).toBe(row.address)
-  })
-
-  it.each(gaps)('derives the gap address for $lo..$hi on $network', (row) => {
-    const state = encodeGapState(fromHex(row.lo), fromHex(row.hi))
-    expect(toHex(state)).toBe(row.state)
-    expect(registry.gap.address(prefixFor(row.network), state).text).toBe(row.address)
-  })
-
-  it.each(owners)('renders the owner pair of scheme $ownerType on $network as its address', (row) => {
-    const address = ownerAddress(prefixFor(row.network), row.ownerType, hex32(row.owner, 'owner')) ?? null
-    expect(address).toBe(row.address)
+    expect(deedAddressOfState({ ...registry, prefix: prefixFor(row.network) }, state)).toBe(row.address)
   })
 })
 

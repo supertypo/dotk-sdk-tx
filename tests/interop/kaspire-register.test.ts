@@ -1,5 +1,5 @@
-// Cross-implementation proof for a registration: both halves, the commit that splits a gap and
-// the reveal that activates the deed, signed by Kaspire's own Rust core (compiled to wasm) and
+// Cross-implementation proof for a registration: both halves, the commit that locks the stake and
+// the reveal that mints the deed, signed by Kaspire's own Rust core (compiled to wasm) and
 // verified by this package. The wallet signs only the funding inputs in each: the covenant seat
 // carries this package's own signature script and is left as it is, which is the one shape the
 // transfer proof in `kaspire.test.ts` does not cover.
@@ -7,14 +7,13 @@
 // Skipped unless `KASPIRE_WASM` names the wasm-bindgen module; `kaspire.test.ts` says how to
 // build one.
 import { createRequire } from 'node:module'
-import { Dotk, OwnerType, Version, encodeAddress, toHex } from '@dotk/sdk'
+import { Dotk, OwnerType, Version, encodeAddress, fromHex, toHex } from '@dotk/sdk'
 import { schnorr } from '@noble/curves/secp256k1.js'
 import { describe, expect, it } from 'vitest'
-import type { SpendableUtxo, TxNode } from '../../src/ports.js'
+import type { TxNode } from '../../src/ports.js'
 import { Registrar, scriptPublicKeyOf } from '../../src/registrar.js'
-import type { Gap } from '../../src/release.js'
 import { applySignatures } from '../../src/sign.js'
-import { vectors } from '../vectors.js'
+import { caseOf, coinOf, gapOf } from '../replay.js'
 
 const WASM = process.env['KASPIRE_WASM']
 interface KaspireCore {
@@ -32,17 +31,21 @@ const ownerHex = toHex(ownerKey)
 const address = encodeAddress('kaspatest', Version.PubKey, ownerPub)
 const account = { address, ownerType: OwnerType.Pubkey, owner: toHex(ownerPub) }
 
-const coin: SpendableUtxo = {
-  outpoint: { transactionId: 'bb'.repeat(32), index: 1 },
-  amount: 10_000_000_000n,
-  scriptPublicKey: toHex(scriptPublicKeyOf(address, dotk)),
-  scriptVersion: 0,
-  blockDaaScore: 0n,
-  isCoinbase: false,
-}
+const coin = coinOf({
+  outpoint: ['bb'.repeat(32), 1],
+  spk: toHex(scriptPublicKeyOf(address, dotk)),
+  value: 10_000_000_000,
+})
+const { gap: seat, reveal } = caseOf('register').request
+const gap = gapOf(seat)
+const gapAddress = registry.gap.address(dotk.prefix, fromHex(seat.state)).text
 const node: TxNode = {
   async utxosOf(at) {
+    if (at === gapAddress) return [gap.utxo]
     return at === address ? [coin] : []
+  },
+  async daaScore() {
+    return BigInt(registry.params.open_daa)
   },
   async feerate() {
     return 1
@@ -75,25 +78,15 @@ function kaspireSign(request: { txJson: string; ownerSigInputs: readonly number[
 
 describe.skipIf(!kaspire)('Kaspire signs a dotk registration this package accepts', () => {
   it('authorizes the funding inputs of the commit and of the reveal', async () => {
-    const c = vectors.registrationAssembly[0]!
-    const gap: Gap = {
-      lo: c.gap.lo,
-      hi: c.gap.hi,
-      outpoint: { transactionId: c.gap.outpoint[0], index: c.gap.outpoint[1] },
-      amount: BigInt(registry.params.gap_value),
-      scriptPublicKey: c.gap.spk,
-      scriptVersion: 0,
-      blockDaaScore: 0n,
-      isCoinbase: false,
-      covenantId: registry.registryCovenantId,
-    }
     const registrar = new Registrar({
       dotk,
       node,
       signer: { supportsOwnerScheme: () => true, sign: async () => '' },
       account,
     })
-    const plan = await registrar.planRegistration(c.name, { gap })
+    const { lo, hi, root, count, next } = gap.state
+    const covering = { lo: toHex(lo), hi: toHex(hi), root: toHex(root), count, next }
+    const plan = await registrar.planRegistration(reveal.name, { covering })
 
     for (const half of [plan.commit, plan.reveal]) {
       const { review, signedTxJson } = kaspireSign(half.request)

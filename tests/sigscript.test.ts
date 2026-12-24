@@ -1,47 +1,54 @@
-import { Dotk, encodeActiveDeedState, fromHex, hex32, toHex } from '@dotk/sdk'
+import { Dotk, fromHex, toHex, utf8 } from '@dotk/sdk'
 import { describe, expect, it } from 'vitest'
-import { entrySigScript } from '../src/abi.js'
+import { encodeEntryArgs, entrySigScript, type Arg } from '../src/abi.js'
 import { Script, scriptNumber } from '../src/script.js'
-import { vectors } from './vectors.js'
-
-const dotk = new Dotk({ api: null, network: 'testnet-10' })
-const registry = dotk.protocol
-const deedAbi = registry.deedAbi
-
-function stateOf(name: string, ownerType: number, owner: string): Uint8Array {
-  const padded = new Uint8Array(32)
-  padded.set(new TextEncoder().encode(name))
-  return encodeActiveDeedState(fromHex(dotk.keyOf(name)), ownerType, hex32(owner, 'owner'), padded)
-}
+import { corpora } from './vectors.js'
 
 /**
  * The whole reason this package can exist without a wasm engine: the signature script it builds
  * is the one the corpus holds, byte for byte, or these fail.
  */
-describe('the transfer signature script', () => {
-  it.each(vectors.transferSigScript)(
-    '$name $ownerType -> $newOwnerType witness $witness sig $sig',
-    ({ name, ownerType, owner, newOwnerType, newOwner, witness, sig, sigScript }) => {
-      const redeem = registry.deed.redeem(stateOf(name, ownerType, owner))
-      const sigs = sig === null ? [] : [fromHex(sig, 'sig')]
-      const built = entrySigScript(
-        deedAbi,
-        'transfer',
-        [newOwnerType, hex32(newOwner, 'newOwner'), sigs, witness],
-        redeem
-      )
-      expect(toHex(built)).toBe(sigScript)
-    }
-  )
+describe.each(corpora)('the signature scripts of %s', (network, corpus) => {
+  const registry = new Dotk({ api: null, network }).protocol
+  const abis = { gap: registry.gapAbi, deed: registry.deedAbi, commit: registry.commitAbi }
 
-  it('reads the dispatch tag from the deployment rather than restating it', () => {
-    expect(deedAbi.entries['transfer']!.dispatch_tag).toMatch(/^[0-9a-f]{8}$/)
-    expect(deedAbi.entries['transfer']!.params.map((p) => p.name)).toEqual([
-      'newOwnerType',
-      'newOwner',
-      'sigs',
-      'witness',
-    ])
+  const ARGS: Record<string, string[]> = {
+    'gap register': ['name', 'ownerType', 'owner', 'salt', 'funderSpk', 'cardHash', 'commitIndex', 'prefix', 'suffix'],
+    'gap merge': [],
+    'gap absorbed': [],
+    'commit register': [
+      'name',
+      'ownerType',
+      'owner',
+      'funderSpk',
+      'cardHash',
+      'salt',
+      'funderIndex',
+      'prefix',
+      'suffix',
+    ],
+    'commit refund': ['funderSpk', 'funderIndex', 'outputIndex'],
+    'deed transfer': ['newOwnerType', 'newOwner', 'sig', 'witness'],
+    'deed release': ['sig', 'witness'],
+  }
+
+  /** One argument of a corpus case. The corpus leaves out the template bytes that every register repeats. */
+  function argOf(name: string, given: string | number | null | undefined): Arg {
+    if (name === 'prefix') return registry.deed.prefix()
+    if (name === 'suffix') return registry.deed.suffix()
+    if (name === 'sig') return typeof given === 'string' ? [fromHex(given)] : []
+    if (typeof given === 'number') return given
+    if (typeof given !== 'string') throw new Error(`the corpus gives no ${name}`)
+    return name === 'name' ? utf8.encode(given) : fromHex(given)
+  }
+
+  it.each(corpus.sigScript.map((c, at) => [`${at}: ${c.template} ${c.entry}`, c] as const))('%s', (_, c) => {
+    const abi = abis[c.template]
+    expect(abi.entries[c.entry]!.dispatch_tag).toBe(c.dispatchTag)
+    const args = ARGS[`${c.template} ${c.entry}`]!.map((name) => argOf(name, c.args[name]))
+    const built = toHex(entrySigScript(abi, c.entry, args, registry[c.template].redeem(fromHex(c.state))))
+    expect(built).toBe(c.sigScript)
+    expect(built.startsWith(toHex(encodeEntryArgs(abi, c.entry, args)))).toBe(true)
   })
 })
 

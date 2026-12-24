@@ -42,7 +42,7 @@ export interface CardPlan {
   retires?: boolean | undefined
 }
 
-/** The card a transfer mints for a name's next owner, with these records. */
+/** The card that a records save mints for the name's owner, with these records. */
 export function cardMint(key: Uint8Array, records: Records, spenderType: number, spender: Uint8Array): CardMint {
   const blob = encodeRecords(records)
   return { state: cardState(key, recordsOf(blob), spenderType, spender), blob }
@@ -71,15 +71,12 @@ export function cardInput(card: CardSweep): TxInput {
  * `assemble` appends funding and change after these and never reorders them.
  *
  * A card is pinned to output 1 of the deed's transaction, so the base transaction must leave
- * that index free. A transfer's single continuation leaves it free, and no other entrypoint's
- * outputs do.
+ * that index free, as a transfer's single continuation does.
  */
 export function withCards(base: Tx, plan: CardPlan): { tx: Tx; cardInputs: number[] } {
   const mint = plan.mint
   if (mint) {
-    // A transfer is the one entrypoint that spends one input and pins one output. A release
-    // spends three, and a split or an activate pins more than one output, so each of those
-    // seats a card that rule 2 can never authenticate.
+    // A release pins one output too, but it spends three inputs, and rule 2 finds no deed there.
     if (base.inputs.length !== 1) {
       throw new TxError(
         `a card is minted in a transfer, which spends one input, and this transaction spends ${base.inputs.length}`

@@ -1,4 +1,4 @@
-import { Dotk, OwnerType, SubnameError, encodeActiveDeedState, fromHex, hex32, toHex } from '@dotk/sdk'
+import { Dotk, OwnerType, SubnameError, fromHex, toHex } from '@dotk/sdk'
 import { describe, expect, it } from 'vitest'
 import {
   assemble,
@@ -12,94 +12,60 @@ import {
 import { FeeCeilingError, InsufficientFundingError, MassCeilingError, TxError } from '../src/errors.js'
 
 import type { SpendableUtxo } from '../src/ports.js'
+import { toRpcTransaction } from '../src/adapters.js'
 import { ecdsaSighash, schnorrSighash, transactionId } from '../src/sighash.js'
 import { transferIntent, type Deed } from '../src/transfer.js'
 import { frontierMass, fullBlockHeadroom, massesOf, relayMinimumFee, requiredFee } from '../src/mass.js'
-import { emptyTx, toSafeJson } from '../src/tx.js'
-import { readyMassOf, vectors } from './vectors.js'
-
-const dotk = new Dotk({ api: null, network: 'testnet-10' })
-const registry = dotk.protocol
-
-function stateBytes(name: string, ownerType: number, owner: string): Uint8Array {
-  const padded = new Uint8Array(32)
-  padded.set(new TextEncoder().encode(name))
-  return encodeActiveDeedState(fromHex(dotk.keyOf(name)), ownerType, hex32(owner, 'owner'), padded)
-}
-
-/** The deed the vector describes, as the node would report it. */
-function deedOf(name: string, ownerType: number, owner: string, txid: string, index: number): Deed {
-  return {
-    state: { key: dotk.keyOf(name), ownerType, owner, name },
-    utxo: {
-      outpoint: { transactionId: txid, index },
-      amount: BigInt(registry.params.bond),
-      scriptPublicKey: toHex(registry.deed.scriptPublicKey(stateBytes(name, ownerType, owner))),
-      scriptVersion: 0,
-      blockDaaScore: 0n,
-      isCoinbase: false,
-      covenantId: registry.registryCovenantId,
-    },
-  }
-}
+import { emptyTx, toSafeJson, type Tx } from '../src/tx.js'
+import { encodeRequest } from '../src/wrpc.js'
+import { coinOf, deedOf, deedStateOf, dotk, plainTransfer, rebuild, registry } from './replay.js'
+import { corpora } from './vectors.js'
 
 /**
- * The fee is the one number this package computes rather than reads, and a wrong one is either
- * an overpayment or a transaction the mempool silently will not relay. These replay what
- * the corpus holds for the same transaction.
+ * Every transaction this package builds, against the one that the reference implementation builds
+ * for the same request: the fee and the masses under it, the bodies a wallet and a node parse, the
+ * id, and the digest a signature over each input commits to. Each is wrong silently.
  */
-describe('the assembled transfer', () => {
-  it.each(vectors.transferAssembly)(
-    '$name at feerate $feerate',
-    ({
-      name,
-      ownerType,
-      owner,
-      newOwnerType,
-      newOwner,
-      deedOutpoint,
-      funding,
-      fundingSpk,
-      changeSpk,
-      feerate,
-      readyMass,
-      size,
-      computeMass,
-      transientMass,
-      feeMass,
-      fee,
-      changeValue,
-    }) => {
-      const deed = deedOf(name, ownerType, owner, deedOutpoint[0], deedOutpoint[1])
-      const plan = transferIntent(registry, registry.deedAbi, deed, newOwnerType, newOwner)
-      const coins: SpendableUtxo[] = funding.map(([txid, index, value]) => ({
-        outpoint: { transactionId: txid, index },
-        amount: BigInt(value),
-        scriptPublicKey: fundingSpk,
-        scriptVersion: 0,
-        blockDaaScore: 0n,
-        isCoinbase: false,
-      }))
+describe.each(corpora)('the assembled transactions of %s', (network, corpus) => {
+  const { protocol } = new Dotk({ api: null, network })
 
-      const assembled = assemble(plan.base, {
-        funding: coins,
-        changeScriptPublicKey: changeSpk,
-        feerate,
-        readyMass: readyMassOf({ readyMass }),
-        requiredFunding: 0n,
-      })
+  it('has a case of every kind', () => {
+    const kinds = new Set(corpus.assembly.map((c) => c.kind))
+    expect([...kinds].sort()).toEqual(['commit', 'refund', 'register', 'release', 'transfer'])
+  })
 
-      const masses = assembled.mass
-      expect(masses.size).toBe(BigInt(size))
-      expect(masses.compute).toBe(BigInt(computeMass))
-      expect(masses.transient).toBe(BigInt(transientMass))
-      expect(masses.fee).toBe(BigInt(feeMass))
-      expect(assembled.fee).toBe(BigInt(fee))
-      const change = assembled.changeIndex < 0 ? null : assembled.tx.outputs[assembled.changeIndex]!.value
-      expect(change).toBe(changeValue === null ? null : BigInt(changeValue))
+  it.each(corpus.assembly.map((c, at) => [`${at}: ${c.kind} at feerate ${c.feerate}`, c] as const))('%s', (_, c) => {
+    const { tx, funding, owners } = rebuild(c, protocol)
+    expect(funding).toEqual(c.unsignedInputs)
+    expect(owners).toEqual(c.ownerInputs)
+    expect(leftover(tx)).toBe(BigInt(c.fee))
+    const mass = massesOf(measuredClone(tx, funding))
+    expect([mass.size, mass.compute, mass.transient, mass.fee]).toEqual(
+      [c.size, c.computeMass, c.transientMass, c.feeMass].map(BigInt)
+    )
+    expect(transactionId(tx)).toBe(c.txid)
+    expect(JSON.parse(toSafeJson(tx))).toEqual(JSON.parse(c.safeJson))
+    expect(JSON.parse(encodeRequest(1, 'submitTransaction', toRpcTransaction(tx))).params).toEqual(
+      JSON.parse(c.rpcJson)
+    )
+    for (const { input, schnorr, ecdsa } of c.sighashes) {
+      expect(toHex(schnorrSighash(tx, input))).toBe(schnorr)
+      expect(toHex(ecdsaSighash(tx, input))).toBe(ecdsa)
     }
-  )
+  })
 })
+
+/** What a transaction leaves to the miner. */
+function leftover(tx: Tx): bigint {
+  return tx.inputs.reduce((n, i) => n + i.utxo.amount, 0n) - tx.outputs.reduce((n, o) => n + o.value, 0n)
+}
+
+// The transfer that the suites below fund in other ways.
+const { deed: seat, newOwnerType, newOwner, changeSpk } = plainTransfer.request
+const fundingSpk = plainTransfer.request.coins[0]!.spk
+const deed = deedOf(seat)
+const base = () => transferIntent(registry, registry.deedAbi, deed, newOwnerType, newOwner).base
+const coin = (value: bigint) => coinOf({ outpoint: ['bb'.repeat(32), 1], spk: fundingSpk, value })
 
 /**
  * KIP-9 prices an output at 10^12 / value in storage mass. Change under the floor is not worth
@@ -107,28 +73,14 @@ describe('the assembled transfer', () => {
  * go to fee rather than refusing the transaction, and the fee stays under the ceiling.
  */
 describe('change near the storage floor', () => {
-  const c = vectors.transferAssembly[0]!
-  const deed = deedOf(c.name, c.ownerType, c.owner, c.deedOutpoint[0], c.deedOutpoint[1])
-  const base = () => transferIntent(registry, registry.deedAbi, deed, c.newOwnerType, c.newOwner).base
-  const coin = (amount: bigint): SpendableUtxo => ({
-    outpoint: { transactionId: 'cc'.repeat(32), index: 0 },
-    amount,
-    scriptPublicKey: c.fundingSpk,
-    scriptVersion: 0,
-    blockDaaScore: 0n,
-    isCoinbase: false,
-  })
   const at = (amount: bigint) =>
-    assemble(base(), { funding: [coin(amount)], changeScriptPublicKey: c.changeSpk, feerate: 1, requiredFunding: 0n })
-  const leftover = (a: ReturnType<typeof at>) =>
-    a.tx.inputs.reduce((n, i) => n + i.utxo.amount, 0n) - a.tx.outputs.reduce((n, o) => n + o.value, 0n)
-
+    assemble(base(), { funding: [coin(amount)], changeScriptPublicKey: changeSpk, feerate: 1, requiredFunding: 0n })
   it('folds change under the floor into the fee, and keeps change above it', () => {
     const wide = at(10_000_000_000n)
     expect(wide.changeIndex).toBeGreaterThanOrEqual(0)
     const folded = at(wide.fee + DUST_SOMPI - 1n)
     expect(folded.changeIndex).toBe(-1)
-    expect(folded.fee).toBe(leftover(folded))
+    expect(folded.fee).toBe(leftover(folded.tx))
     expect(folded.fee).toBeLessThanOrEqual(MAX_FEE_SOMPI)
     const kept = at(wide.fee + 10_000_000n)
     expect(kept.changeIndex).toBeGreaterThanOrEqual(0)
@@ -138,11 +90,11 @@ describe('change near the storage floor', () => {
 
   /** Past the fold's ceiling the transaction is refused, and another coin is the remedy, not a fee nobody asked for. */
   it('refuses rather than folds change past the ceiling', () => {
-    const extra = { value: 2_500_000n, scriptPublicKey: c.changeSpk, scriptVersion: 0 }
+    const extra = { value: 2_500_000n, scriptPublicKey: changeSpk, scriptVersion: 0 }
     const withExtra = (amount: bigint) =>
       assemble(
         { ...base(), outputs: [...base().outputs, extra] },
-        { funding: [coin(amount)], changeScriptPublicKey: c.changeSpk, feerate: 1, requiredFunding: 0n }
+        { funding: [coin(amount)], changeScriptPublicKey: changeSpk, feerate: 1, requiredFunding: 0n }
       )
     const wide = withExtra(10_000_000_000n)
     // Change at the ceiling still overruns storage beside the extra output and folds; just past
@@ -179,17 +131,17 @@ describe('change near the storage floor', () => {
    * folds this one and keeps that one.
    */
   it('folds change above the floor where keeping it would overrun storage mass', () => {
-    const extra = { value: 50_000_000n, scriptPublicKey: c.changeSpk, scriptVersion: 0 }
+    const extra = { value: 50_000_000n, scriptPublicKey: changeSpk, scriptVersion: 0 }
     const withExtra = (amount: bigint) =>
       assemble(
         { ...base(), outputs: [...base().outputs, extra] },
-        { funding: [coin(amount)], changeScriptPublicKey: c.changeSpk, feerate: 1, requiredFunding: 0n }
+        { funding: [coin(amount)], changeScriptPublicKey: changeSpk, feerate: 1, requiredFunding: 0n }
       )
     const wide = withExtra(10_000_000_000n)
     // The coin funds the extra output too, so the leftover is the change.
     const folded = withExtra(extra.value + wide.fee + DUST_SOMPI)
     expect(folded.changeIndex).toBe(-1)
-    expect(folded.fee).toBe(leftover(folded))
+    expect(folded.fee).toBe(leftover(folded.tx))
     expect(folded.tx.outputs).toHaveLength(base().outputs.length + 1)
     // The same change beside the bare continuation clears the cap and stays.
     const plain = at(at(10_000_000_000n).fee + DUST_SOMPI)
@@ -210,31 +162,19 @@ describe('change near the storage floor', () => {
 })
 
 describe('what assembly refuses', () => {
-  const case0 = vectors.transferAssembly[0]!
-  const deed = deedOf(case0.name, case0.ownerType, case0.owner, case0.deedOutpoint[0], case0.deedOutpoint[1])
-  const plan0 = () => transferIntent(registry, registry.deedAbi, deed, case0.newOwnerType, case0.newOwner)
-  const plan = plan0
   const buildAtFee = (base: Parameters<typeof assemble>[0], fee: bigint) =>
     assemble(base, {
       funding: [coin(100_000_000_000n)],
-      changeScriptPublicKey: case0.changeSpk,
-      feerate: Number(fee) / 16435,
+      changeScriptPublicKey: changeSpk,
+      feerate: Number(fee) / plainTransfer.feeMass,
       requiredFunding: 0n,
     })
-  const coin = (value: bigint): SpendableUtxo => ({
-    outpoint: { transactionId: 'bb'.repeat(32), index: 1 },
-    amount: value,
-    scriptPublicKey: case0.fundingSpk,
-    scriptVersion: 0,
-    blockDaaScore: 0n,
-    isCoinbase: false,
-  })
 
   it('names a shortfall rather than building something unpayable', () => {
     expect(() =>
-      assemble(plan().base, {
+      assemble(base(), {
         funding: [coin(1000n)],
-        changeScriptPublicKey: case0.changeSpk,
+        changeScriptPublicKey: changeSpk,
         feerate: 1,
         requiredFunding: 0n,
       })
@@ -243,9 +183,9 @@ describe('what assembly refuses', () => {
 
   it('will not build past the fee ceiling', () => {
     expect(() =>
-      assemble(plan().base, {
+      assemble(base(), {
         funding: [coin(100_000_000_000n)],
-        changeScriptPublicKey: case0.changeSpk,
+        changeScriptPublicKey: changeSpk,
         feerate: 1e9,
         requiredFunding: 0n,
       })
@@ -258,29 +198,28 @@ describe('what assembly refuses', () => {
     // and `InsufficientFundingError` extends `TxError`, so asserting through it would pass on
     // that refusal and leave the rule untested. The rule lives in `build`, and it is a backstop
     // for an intent that frees value, which this version does not build.
-    const base = plan0().base
-    const freeing = { ...base, outputs: [{ ...base.outputs[0]!, value: 1n }] }
+    const freeing = { ...base(), outputs: [{ ...base().outputs[0]!, value: 1n }] }
     expect(() =>
-      build(freeing, [], { funding: [], changeScriptPublicKey: case0.changeSpk, feerate: 1, requiredFunding: 0n }, 0n)
+      build(freeing, [], { funding: [], changeScriptPublicKey: changeSpk, feerate: 1, requiredFunding: 0n }, 0n)
     ).toThrow(/no input signs/)
     expect(() =>
-      assemble(base, { funding: [], changeScriptPublicKey: case0.changeSpk, feerate: 1, requiredFunding: 0n })
+      assemble(base(), { funding: [], changeScriptPublicKey: changeSpk, feerate: 1, requiredFunding: 0n })
     ).toThrow(InsufficientFundingError)
   })
 
   it('drops change below dust into the fee rather than making an unspendable output', () => {
     // Fund it so the remainder after the fee lands under the dust floor. No change output is
     // built and the leftover pays the miner instead of sitting where nobody can spend it.
-    const withChange = assemble(plan0().base, {
+    const withChange = assemble(base(), {
       funding: [coin(100_000_000_000n)],
-      changeScriptPublicKey: case0.changeSpk,
+      changeScriptPublicKey: changeSpk,
       feerate: 1,
       requiredFunding: 0n,
     })
     const scrap = DUST_SOMPI / 4n
-    const bare = assemble(plan0().base, {
+    const bare = assemble(base(), {
       funding: [coin(withChange.fee + scrap)], // the deed already funds its own continuation
-      changeScriptPublicKey: case0.changeSpk,
+      changeScriptPublicKey: changeSpk,
       feerate: 1,
       requiredFunding: 0n,
     })
@@ -303,9 +242,9 @@ describe('what assembly refuses', () => {
    */
   it('settles anywhere in the band where the leftover is worth less than dust', () => {
     const at = (funding: bigint) =>
-      assemble(plan0().base, {
+      assemble(base(), {
         funding: [coin(funding)],
-        changeScriptPublicKey: case0.changeSpk,
+        changeScriptPublicKey: changeSpk,
         feerate: 0,
         requiredFunding: 0n,
       })
@@ -319,19 +258,18 @@ describe('what assembly refuses', () => {
 
   it('checks the fee ceiling on the first pass as well as on later ones', () => {
     // `build` refuses before the loop ever runs, which the loop's own check cannot cover.
-    expect(() => buildAtFee(plan0().base, MAX_FEE_SOMPI + 1n)).toThrow(FeeCeilingError)
+    expect(() => buildAtFee(base(), MAX_FEE_SOMPI + 1n)).toThrow(FeeCeilingError)
   })
 })
 
 describe('what the transfer intent refuses before a wallet sees it', () => {
-  const case0 = vectors.transferAssembly[0]!
-  const good = () => deedOf(case0.name, case0.ownerType, case0.owner, case0.deedOutpoint[0], case0.deedOutpoint[1])
-  const build = (deed: Deed, newOwner = case0.newOwner) =>
-    transferIntent(registry, registry.deedAbi, deed, case0.newOwnerType, newOwner)
+  const { name, ownerType, owner } = deed.state
+  const good = () => deedOf(seat)
+  const build = (deed: Deed, to = newOwner) => transferIntent(registry, registry.deedAbi, deed, newOwnerType, to)
 
   it('refuses a UTXO that does not pay to the deed this name and owner derive', () => {
     const deed = good()
-    deed.utxo.scriptPublicKey = toHex(registry.deed.scriptPublicKey(stateBytes('other', case0.ownerType, case0.owner)))
+    deed.utxo.scriptPublicKey = toHex(registry.deed.scriptPublicKey(fromHex(deedStateOf('other', ownerType, owner))))
     expect(() => build(deed)).toThrow(/does not pay to the deed/)
   })
 
@@ -391,61 +329,17 @@ describe('what the transfer intent refuses before a wallet sees it', () => {
   })
 
   it('refuses a transfer that moves no deed and touches no card', () => {
-    expect(() => build(good(), case0.owner)).toThrow(`this transfer of ${dotk.display(case0.name)} mints no card`)
-  })
-})
-
-/**
- * The three things a node or a wallet reads that nothing else in this suite checks: the body
- * they parse, the id it carries, and the digest a signature over each input commits to. Each
- * one is wrong silently, and each is replayed from the corpus here.
- */
-describe('what the node and the wallet are handed', () => {
-  const rebuild = (c: (typeof vectors.transferAssembly)[number]) => {
-    const deed = deedOf(c.name, c.ownerType, c.owner, c.deedOutpoint[0], c.deedOutpoint[1])
-    const plan = transferIntent(registry, registry.deedAbi, deed, c.newOwnerType, c.newOwner)
-    const coins: SpendableUtxo[] = c.funding.map(([txid, index, value]) => ({
-      outpoint: { transactionId: txid, index },
-      amount: BigInt(value),
-      scriptPublicKey: c.fundingSpk,
-      scriptVersion: 0,
-      blockDaaScore: 0n,
-      isCoinbase: false,
-    }))
-    return assemble(plan.base, {
-      funding: coins,
-      changeScriptPublicKey: c.changeSpk,
-      feerate: c.feerate,
-      readyMass: readyMassOf(c),
-      requiredFunding: 0n,
-    })
-  }
-
-  it.each(vectors.transferAssembly)('$name serializes to the body the corpus holds', (c) => {
-    expect(JSON.parse(toSafeJson(rebuild(c).tx))).toEqual(JSON.parse(c.safeJson))
-  })
-
-  it.each(vectors.transferAssembly)('$name carries the id the corpus holds', (c) => {
-    expect(transactionId(rebuild(c).tx)).toBe(JSON.parse(c.safeJson).id)
-  })
-
-  it.each(vectors.transferAssembly)('$name commits to the digests the corpus holds', (c) => {
-    const tx = rebuild(c).tx
-    for (const { input, schnorr, ecdsa } of c.sighashes) {
-      expect(toHex(schnorrSighash(tx, input))).toBe(schnorr)
-      expect(toHex(ecdsaSighash(tx, input))).toBe(ecdsa)
-    }
+    expect(ownerType).toBe(newOwnerType)
+    expect(() => build(good(), owner)).toThrow(`this transfer of ${dotk.display(name)} mints no card`)
   })
 })
 
 describe('destinations this package refuses', () => {
-  const case0 = vectors.transferAssembly[0]!
-  const deed = () => deedOf(case0.name, case0.ownerType, case0.owner, case0.deedOutpoint[0], case0.deedOutpoint[1])
-  const to = (ownerType: number, owner: string) => transferIntent(registry, registry.deedAbi, deed(), ownerType, owner)
+  const to = (ownerType: number, owner: string) => transferIntent(registry, registry.deedAbi, deed, ownerType, owner)
 
   it('refuses a script-hash owner, which nothing here could spend again', () => {
     // The covenant allows it as owner self-harm. It is not self-harm when a sender picks it
-    // for someone else, and `activate` cannot mint one, so this is the only door to it.
+    // for someone else.
     expect(() => to(OwnerType.ScriptHash, '44'.repeat(32))).toThrow(/cannot be moved again/)
   })
 
@@ -454,35 +348,22 @@ describe('destinations this package refuses', () => {
   })
 
   it('still accepts the key-owned schemes', () => {
-    expect(() => to(case0.newOwnerType, case0.newOwner)).not.toThrow()
+    expect(() => to(newOwnerType, newOwner)).not.toThrow()
   })
 })
 
 describe('the fee rules', () => {
-  const c = vectors.transferAssembly[0]!
-  const deed = deedOf(c.name, c.ownerType, c.owner, c.deedOutpoint[0], c.deedOutpoint[1])
   const FULL = 500_001n
   const build = (value: bigint, feerate: number, readyMass?: bigint | null) =>
-    assemble(transferIntent(registry, registry.deedAbi, deed, c.newOwnerType, c.newOwner).base, {
+    assemble(base(), {
       funding: [coin(value)],
-      changeScriptPublicKey: c.changeSpk,
+      changeScriptPublicKey: changeSpk,
       feerate,
       readyMass,
       requiredFunding: 0n,
     })
   const at = (feerate: number, readyMass?: bigint | null) => build(100_000_000_000n, feerate, readyMass)
   const measured = (a: ReturnType<typeof at>) => measuredClone(a.tx, a.fundingInputs)
-  function coin(value: bigint): SpendableUtxo {
-    return {
-      outpoint: { transactionId: 'bb'.repeat(32), index: 1 },
-      amount: value,
-      scriptPublicKey: c.fundingSpk,
-      scriptVersion: 0,
-      blockDaaScore: 0n,
-      isCoinbase: false,
-    }
-  }
-
   it('pays exactly the relay floor while blocks have room', () => {
     const a = at(700, 500_000n)
     expect(a.fee).toBe(relayMinimumFee(massesOf(measured(a)).fee))
@@ -542,14 +423,14 @@ describe('the fee rules', () => {
   })
 
   it('funds a registration with headroom priced on the rate only while blocks are full', () => {
-    expect(fullBlockHeadroom(500, FULL)).toBe(75_000_000n)
+    expect(fullBlockHeadroom(500, FULL)).toBe(175_000_000n)
     expect(fullBlockHeadroom(500, 500_000n)).toBe(0n)
     expect(fullBlockHeadroom(500, null)).toBe(0n)
     expect(fullBlockHeadroom(1e9, FULL)).toBe(MAX_FEE_SOMPI)
   })
 
   it('refuses a coin whose change cannot carry its own storage mass, rather than burn it', () => {
-    expect(() => build(15_170_522n, 100, FULL)).toThrow()
+    expect(() => build(12_000_000n, 100, FULL)).toThrow(/cannot pay for its own storage mass/)
   })
 })
 
@@ -571,31 +452,15 @@ describe('a feerate no node would report', () => {
 })
 
 describe('what a wallet is told when it cannot afford the transfer', () => {
-  const case0 = vectors.transferAssembly[0]!
-  const deed = deedOf(case0.name, case0.ownerType, case0.owner, case0.deedOutpoint[0], case0.deedOutpoint[1])
   const at = (funding: SpendableUtxo[]) =>
-    assemble(transferIntent(registry, registry.deedAbi, deed, case0.newOwnerType, case0.newOwner).base, {
-      funding,
-      changeScriptPublicKey: case0.changeSpk,
-      feerate: 1,
-      requiredFunding: 0n,
-    })
+    assemble(base(), { funding, changeScriptPublicKey: changeSpk, feerate: 1, requiredFunding: 0n })
 
   /**
    * The figure has to be the cost, not the dust threshold the first selection once targeted.
    * A wallet renders it as "top up by this much", and the user comes back and fails again.
    */
   it('names what the transfer costs, not the threshold selection starts from', () => {
-    const affordable = at([
-      {
-        outpoint: { transactionId: 'bb'.repeat(32), index: 1 },
-        amount: 100_000_000_000n,
-        scriptPublicKey: case0.fundingSpk,
-        scriptVersion: 0,
-        blockDaaScore: 0n,
-        isCoinbase: false,
-      },
-    ])
+    const affordable = at([coin(100_000_000_000n)])
     let named: bigint | undefined
     try {
       at([])

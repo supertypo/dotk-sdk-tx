@@ -14,8 +14,8 @@
 //
 // It moves the name between the two keys and back, so it is repeatable and leaves the registry
 // as it found it. It spends real coins: two transfers, network fee only. With `DOTK_LIVE_API`
-// naming an indexer serving that deployment, the outbound transfer also mints a card for the
-// second key, and the return sweeps it, so the card's value comes back too.
+// naming an API that serves that deployment, the second key also saves records, and the return
+// sweeps their card, so the card's value comes back too.
 
 import { readFileSync } from 'node:fs'
 import {
@@ -117,7 +117,7 @@ live('against a real node', () => {
   type Key = ReturnType<typeof keyAt>
 
   /** Hand the name from one key to the other, and answer once the chain shows it moved. */
-  const handOver = async (from: Key, to: Key, records?: Records) => {
+  const handOver = async (from: Key, to: Key) => {
     const rpc = await WrpcJson.connect(NODE!)
     try {
       const dotk = new Dotk({ api: API ?? null, network: NETWORK })
@@ -125,11 +125,11 @@ live('against a real node', () => {
       const signer = new LocalSigner(from.secret)
       const registrar = new Registrar({ dotk, node, signer, account: from.account })
 
-      const plan = await registrar.planTransfer(NAME, to.address, records ? { records } : undefined)
+      const plan = await registrar.planTransfer(NAME, to.address)
       expect(plan.fee).toBeGreaterThan(0n)
       expect(plan.fromDeed).not.toBe(plan.toDeed)
       expect(plan.recipient).toBe(to.address)
-      expect(plan.cards.minted).toBe(records !== undefined)
+      expect(plan.cards.minted).toBe(false)
       signer.tx = plan.assembled.tx
 
       const txid = await registrar.submit(plan)
@@ -137,17 +137,9 @@ live('against a real node', () => {
       // The id the node answers with is the one this package computed before signing.
       expect(txid).toBe(JSON.parse(plan.request.txJson).id)
 
-      const minted = decodeCardPayload(fromHex(plan.assembled.tx.payload))
-      const cardAt = minted && cardAddress(dotk.prefix, minted.state)
       for (let tries = 0; tries < 40; tries++) {
         const held = await node.utxosOf(plan.toDeed)
-        if (held.some((u) => u.covenantId?.toLowerCase() === dotk.protocol.registryCovenantId)) {
-          // Rule 2 in the flesh: the card is output 1 of the transaction the deed came from.
-          if (cardAt) {
-            const card = (await node.utxosOf(cardAt)).find((u) => u.outpoint.transactionId === txid)
-            expect(card?.outpoint.index).toBe(1)
-            expect(card?.amount).toBe(BigInt(CARD_VALUE))
-          }
+        if (held.some((u) => u.covenantId?.toLowerCase() === dotk.registryCovenantId)) {
           return { txid, plan }
         }
         await new Promise((r) => setTimeout(r, 1500))
@@ -158,23 +150,52 @@ live('against a real node', () => {
     }
   }
 
+  /** The owner saves `records` on a transfer to itself, and answers once the API lists the card. */
+  const saveRecords = async (owner: Key, records: Records) => {
+    const rpc = await WrpcJson.connect(NODE!)
+    try {
+      const dotk = new Dotk({ api: API!, network: NETWORK })
+      const signer = new LocalSigner(owner.secret)
+      const node = nodeOver(rpc, dotk.network)
+      const registrar = new Registrar({ dotk, node, signer, account: owner.account })
+      const plan = await registrar.planRecords(NAME, records)
+      expect(plan.cards.minted).toBe(true)
+      signer.tx = plan.assembled.tx
+      const txid = await registrar.submit(plan)
+      // Rule 2 in the flesh: the card is output 1 of the transaction the deed came from.
+      const minted = decodeCardPayload(fromHex(plan.assembled.tx.payload))!
+      for (let tries = 0; tries < 40; tries++) {
+        const card = (await node.utxosOf(cardAddress(dotk.prefix, minted.state))).find(
+          (u) => u.outpoint.transactionId === txid
+        )
+        if (card) {
+          expect(card.outpoint.index).toBe(1)
+          expect(card.amount).toBe(BigInt(CARD_VALUE))
+          break
+        }
+        await new Promise((r) => setTimeout(r, 1500))
+      }
+      for (let tries = 0; tries < 40; tries++) {
+        if ((await dotk.cardsOf(owner.address)).some((c) => c.outpointTxid === txid)) return
+        await new Promise((r) => setTimeout(r, 1500))
+      }
+      throw new Error(`the records transfer ${txid} never reached the API's cards`)
+    } finally {
+      rpc.close()
+    }
+  }
+
   it('moves a name to another key and back', async () => {
     const a = keyAt('wallet.key')
     const b = keyAt('wallet2.key')
-    const there = await handOver(a, b, API ? { url: 'https://kaspa.org', primary: true } : undefined)
-    if (API) {
-      // The return sweeps what the indexer lists, so wait for it to have seen the mint.
-      const dotk = new Dotk({ api: API, network: NETWORK })
-      for (let tries = 0; tries < 40; tries++) {
-        if ((await dotk.cardsOf(b.address)).some((c) => c.outpointTxid === there.txid)) break
-        await new Promise((r) => setTimeout(r, 1500))
-      }
-    }
+    const there = await handOver(a, b)
+    // Readers ignore a card on a transfer that changes the owner, so the new owner saves its own.
+    if (API) await saveRecords(b, { url: 'https://kaspa.org', primary: true })
     const back = await handOver(b, a)
     // The round trip is closed: the deed is back where it started, by a different route.
     expect(back.plan.toDeed).toBe(there.plan.fromDeed)
     expect(back.txid).not.toBe(there.txid)
-    // The card minted on the way out came back with the return, once the indexer had listed it.
+    // The card the new owner saved came back with the return, once the indexer had listed it.
     if (API) expect(back.plan.cards.swept).toBe(1)
   }, 300_000)
   /**
@@ -202,17 +223,17 @@ live('against a real node', () => {
       const plan = await asA.planRegistration(fresh)
       expect(plan.name).toBe(fresh)
       expect(plan.tier).toBe(BigInt(dotk.quote(fresh).fee))
-      expect(plan.locked).toBe(BigInt(dotk.params.bond) + BigInt(dotk.params.gap_value))
+      expect(plan.locked).toBe(BigInt(dotk.quote(fresh).lockedValue))
       expect(plan.fee).toBeGreaterThan(0n)
       // The reveal is chained on the commit's own change, which is why both can be signed first.
-      expect(plan.reveal.assembled.tx.inputs[1]!.previousOutpoint.transactionId).toBe(
+      expect(plan.reveal.assembled.tx.inputs[2]!.previousOutpoint.transactionId).toBe(
         JSON.parse(plan.commit.request.txJson).id
       )
 
       signerA.tx = plan.commit.assembled.tx
       const commit = await asA.submit(plan.commit)
       expect(commit).toBe(JSON.parse(plan.commit.request.txJson).id)
-      // The reveal waits for the commit to be mined.
+      // The reveal waits for the commit to be mined and aged.
       await asA.waitForCommit(plan)
       signerA.tx = plan.reveal.assembled.tx
       const reveal = await asA.submit(plan.reveal)
@@ -220,7 +241,7 @@ live('against a real node', () => {
 
       // The deed the plan named is the one the chain now holds, under this registry's lineage.
       const held = await waitForDeed(node, dotk, plan.deed)
-      expect(held.amount).toBe(BigInt(dotk.params.bond))
+      expect(held.amount).toBe(BigInt(dotk.quote(fresh).bond))
 
       // --- and the name resolves to the address that registered it ---
       if (API) {
@@ -250,7 +271,7 @@ live('against a real node', () => {
       }
       const ended = await asB.planRelease(fresh)
       expect(ended.name).toBe(fresh)
-      expect(ended.returned).toBe(BigInt(dotk.params.bond) + BigInt(dotk.params.gap_value) - ended.fee)
+      expect(ended.returned).toBe(BigInt(dotk.quote(fresh).lockedValue) - ended.fee)
       signerB.tx = ended.assembled.tx
       const exit = await asB.submit(ended)
       expect(exit).toMatch(/^[0-9a-f]{64}$/)
@@ -258,7 +279,7 @@ live('against a real node', () => {
       // The deed is gone, which is the only thing that says the merge really landed.
       for (let tries = 0; tries < 40; tries++) {
         const still = await node.utxosOf(ended.fromDeed)
-        if (!still.some((u) => u.covenantId?.toLowerCase() === dotk.protocol.registryCovenantId)) {
+        if (!still.some((u) => u.covenantId?.toLowerCase() === dotk.registryCovenantId)) {
           console.log(
             `  ${fresh}.k: registered (${commit}, ${reveal}), handed over, released (${exit}); ` +
               `tier ${plan.tier} sompi, fees ${plan.fee + moved.fee + ended.fee}`
@@ -277,7 +298,7 @@ live('against a real node', () => {
   const waitForDeed = async (node: ReturnType<typeof nodeOver>, dotk: Dotk, address: string) => {
     for (let tries = 0; tries < 40; tries++) {
       const held = await node.utxosOf(address)
-      const found = held.find((u) => u.covenantId?.toLowerCase() === dotk.protocol.registryCovenantId)
+      const found = held.find((u) => u.covenantId?.toLowerCase() === dotk.registryCovenantId)
       if (found) return found
       await new Promise((r) => setTimeout(r, 1500))
     }

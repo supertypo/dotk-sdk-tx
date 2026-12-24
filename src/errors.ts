@@ -80,13 +80,12 @@ export class UndecodableCardError extends TxError {
 }
 
 /**
- * A registration's commit went out, and the node did not show it mined before the wait ran out,
- * so this package held the reveal back.
+ * A registration's commit went out, and the node did not show it mined and aged before the wait ran
+ * out, so this package held the reveal back.
  *
- * Once the node shows the commit mined, a PENDING deed holds the name, and `Registrar.planActivate`
- * finishes the registration. If the commit never mines, no PENDING deed exists. The registrar
- * that sent the commit then refuses its gap, so a new registration of the name needs a fresh
- * `Registrar`.
+ * Once the commit is mined and aged, `Registrar.planActivate` finishes the registration with
+ * `salt`, or `Registrar.planCommitRefund` takes the stake back. Without the salt, only the refund
+ * is left.
  */
 export class CommitNotMinedError extends TxError {
   override name = 'CommitNotMinedError'
@@ -94,17 +93,32 @@ export class CommitNotMinedError extends TxError {
     readonly nameOf: string,
     /** The commit's transaction id. */
     readonly commit: string,
+    /** The salt of the commitment, hex. */
+    readonly salt: string,
     /** The limit the wait ran to, in milliseconds. */
     readonly timeoutMs: number,
     options?: { cause?: unknown }
   ) {
     super(
-      `${nameOf} is committed but not revealed. The node did not show the commit ${commit} mined within ` +
-        `${timeoutMs} ms, so this package held the reveal back. Once the commit is mined, run ` +
-        `planActivate('${nameOf}') before the eviction window closes. After that, anyone can evict the PENDING deed. ` +
-        'The evictor takes the name bond and the gap value, and the deposit goes to the devfund',
+      `${nameOf} is committed but not revealed. The node did not show the commit ${commit} mined and aged within ` +
+        `${timeoutMs} ms, so this package held the reveal back. Keep the salt ${salt}. Once the commit is mined ` +
+        `and aged, run planActivate('${nameOf}', { salt: '${salt}' }) with the \`records\` of the registration, ` +
+        'if it had any. Or take the stake back through planCommitRefund',
       options
     )
+  }
+}
+
+/** The registry refuses a register before the DAA score `openDaa`, so an earlier commit only locks its stake. */
+export class RegistrationNotOpenError extends TxError {
+  override name = 'RegistrationNotOpenError'
+  constructor(
+    /** The DAA score from which the registry accepts a registration. */
+    readonly openDaa: bigint,
+    /** The node's virtual DAA score at the refusal. */
+    readonly virtualDaa: bigint
+  ) {
+    super(`registration opens at DAA score ${openDaa}, and the chain is at ${virtualDaa}`)
   }
 }
 

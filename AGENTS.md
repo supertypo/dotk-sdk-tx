@@ -67,9 +67,11 @@ new optional field, never a changed signature.
   flavor, before it is adopted. A signature is never merely counted.
 - No plan leaves an output that no input signs. A signature script sits outside the sighash, so
   such an output is a bearer value.
-- Every intent pins the protocol value it spends: the bond of an ACTIVE deed, the bond and the
-  deposit of a PENDING one, the gap value of a gap.
-- A registration refuses an owner nothing can spend, on both halves, before the posting.
+- Every intent pins the protocol value it spends: the bond of a deed, the gap value of a gap, the
+  stake of a commit.
+- The registrar holds every plan to `ceiling`, what a transaction of its kind takes from its payer.
+- A registration refuses an owner nothing can spend, on both halves, before the stake is locked.
+- An error after a sent commit names the salt, because only the salt rebuilds the reveal.
 
 ### Subnames
 
@@ -96,8 +98,8 @@ encoding worth a hand-written client. Borsh is what every wallet uses, and it is
 here. Its methods travel as numeric ids, and every message type carries its own version
 prologue. None of that has a second implementation in the corpus.
 
-README.md describes the two transaction shapes. `transferAssembly`'s `safeJson` and `rpcJson`
-pin both.
+README.md describes the two transaction shapes. The `safeJson` and the `rpcJson` of each
+`assembly` case pin both.
 
 ### The fee rules follow the reference implementation
 
@@ -192,6 +194,9 @@ npm run lint && npm run typecheck && npm run format:check && npm test && npm run
 
 CI runs the five on every push and pull request, under `.github/workflows/ci.yml`. It runs them
 after the fact, so the sequence above still runs before a push. The package is in production.
+On a branch other than `main`, CI builds the same branch of `@dotk/sdk` and links it, where that
+branch exists. `main`, a tag and a pull request into `main` take `@dotk/sdk` from the registry, so
+a release is checked against the copy that an integrator installs.
 This repository commits its own `package-lock.json`.
 
 ## The live tests

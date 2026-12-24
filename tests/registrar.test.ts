@@ -18,10 +18,11 @@ import {
   encodeAddress,
   encodeActiveDeedState,
   encodeGapState,
-  encodePendingDeedState,
   encodeRecords,
   feeForName,
   fromHex,
+  type GapOut,
+  type GapState,
   hex32,
   names,
   recordsOf,
@@ -37,7 +38,9 @@ import type { Account, SignRequest, Signer, SpendableUtxo, TxNode } from '../src
 import {
   CommitNotMinedError,
   InsufficientFundingError,
+  SubmitError,
   NodeError,
+  RegistrationNotOpenError,
   TxError,
   UndecodableCardError,
 } from '../src/errors.js'
@@ -50,7 +53,7 @@ import {
   scriptPublicKeyOf,
 } from '../src/registrar.js'
 import { mergeRecords } from '../src/records.js'
-import type { Gap } from '../src/release.js'
+import { commitStateOf, revealCommitment, type Reveal } from '../src/register.js'
 import { schnorrSighash, transactionId } from '../src/sighash.js'
 import { SIGHASH_ALL, patchPlaceholder } from '../src/sign.js'
 import { deedAddressOfState } from '../src/transfer.js'
@@ -58,6 +61,7 @@ import type { Tx } from '../src/tx.js'
 
 const dotk = new Dotk({ api: null, network: 'testnet-10' })
 const registry = dotk.protocol
+const { open_daa: OPEN, t_commit: T_COMMIT } = registry.params
 
 const ownerKey = schnorr.utils.randomSecretKey()
 const ownerPub = schnorr.getPublicKey(ownerKey)
@@ -164,6 +168,48 @@ class LocalSigner implements Signer {
   }
 }
 
+const KEY = names.keyBytesOf(NAME)
+/** A gap over the whole keyspace, open to a registration, and the two that flank {@link NAME} in it. */
+const OPEN_GAP: GapState = {
+  lo: new Uint8Array(32),
+  hi: new Uint8Array(32).fill(0xff),
+  root: new Uint8Array(32).fill(9),
+  count: 3,
+  next: 3,
+}
+const LOWER: GapState = { ...OPEN_GAP, hi: KEY }
+const UPPER: GapState = { ...OPEN_GAP, lo: KEY }
+
+/** A gap as the API serves it. */
+const served = (g: GapState): GapOut => ({
+  lo: toHex(g.lo),
+  hi: toHex(g.hi),
+  root: toHex(g.root),
+  count: g.count,
+  next: g.next,
+})
+const neighbours = { predecessor: served(LOWER), successor: served(UPPER) }
+
+/** The inner node, also holding these gaps, on a chain that registrations are open on. */
+function nodeWithGaps(inner: TxNode, ...gaps: GapState[]): TxNode {
+  const at = new Map(
+    gaps.map((gap, index) => {
+      const state = encodeGapState(gap)
+      const utxo: SpendableUtxo = {
+        outpoint: { transactionId: 'ba'.repeat(32), index },
+        amount: BigInt(registry.params.gap_value),
+        scriptPublicKey: toHex(registry.gap.scriptPublicKey(state)),
+        scriptVersion: 0,
+        blockDaaScore: 0n,
+        isCoinbase: false,
+        covenantId: registry.registryCovenantId,
+      }
+      return [registry.gap.address(dotk.prefix, state).text, [utxo]]
+    })
+  )
+  return { daaScore: async () => BigInt(OPEN), ...inner, utxosOf: async (a) => at.get(a) ?? inner.utxosOf(a) }
+}
+
 function registrarWith(node: TxNode, signer: Signer = new LocalSigner()) {
   const r = new Registrar({ dotk, node, signer, account })
   return { registrar: r, signer }
@@ -232,6 +278,12 @@ describe('planning a transfer', () => {
     expect(plan.assembled.tx.inputs[1]!.previousOutpoint.transactionId).toBe(coin.outpoint.transactionId)
   })
 
+  it('refuses a coin that the node reports under this account and that pays another', async () => {
+    const theirs = { ...coin, scriptPublicKey: toHex(scriptPublicKeyOf(recipient, dotk)) }
+    const { registrar } = registrarWith(fakeNode({ coins: [theirs] }))
+    await expect(registrar.planTransfer(NAME, recipient)).rejects.toThrow(/a coin of another account/)
+  })
+
   it('treats a null covenant id as a plain coin, which is how wRPC JSON spells one', async () => {
     const node = fakeNode({ coins: [{ ...coin, covenantId: null }] })
     const { registrar } = registrarWith(node)
@@ -241,6 +293,17 @@ describe('planning a transfer', () => {
   it('refuses when the wallet cannot authorize the deed’s scheme', async () => {
     const { registrar } = registrarWith(fakeNode(), new LocalSigner(OwnerType.P2pkEcdsaEven))
     await expect(registrar.planTransfer(NAME, recipient)).rejects.toThrow(/cannot authorize/)
+  })
+
+  it('refuses an account whose deeds no signature approves', () => {
+    const script: Account = { ...account, ownerType: OwnerType.ScriptHash }
+    const registrar = new Registrar({
+      dotk,
+      node: fakeNode(),
+      signer: new LocalSigner(OwnerType.ScriptHash),
+      account: script,
+    })
+    return expect(registrar.planTransfer(NAME, recipient)).rejects.toThrow(/approves by a co-present input/)
   })
 
   it('says the name is not held when the deed is absent', async () => {
@@ -300,7 +363,9 @@ describe('submitting', () => {
     expect(e).toBeInstanceOf(SdkNodeError)
     expect((e as Error).name).toBe('NodeError')
     expect((e as Error).message).toMatch(/ECONNREFUSED/)
-    await expect(registrar.planTransfer(NAME, recipient)).rejects.toThrow(InsufficientFundingError)
+    const short = await registrar.planTransfer(NAME, recipient).catch((e: unknown) => e)
+    expect(short).toBeInstanceOf(InsufficientFundingError)
+    expect((short as Error).message).toMatch(/Call resync\(\)/)
     // Once the node's view has settled, a resync reads the wallet as the node reports it.
     registrar.resync()
     await expect(registrar.planTransfer(NAME, recipient)).resolves.toBeDefined()
@@ -804,25 +869,16 @@ describe('cards', () => {
     expect(cleared.cards.minted).toBe(false)
   })
 
-  it('mints for the recipient on a transfer with records, and sweeps unless told not to', async () => {
+  it('sweeps on a transfer unless told not to, and mints no card for the recipient', async () => {
     const old = oldCard()
     const node = nodeWith({ [old.address]: [old.utxo] })
     const registrar = new Registrar({ dotk: dotkListing([old.listing]), node, signer: new LocalSigner(), account })
 
-    const carried = await registrar.planTransfer(NAME, recipient, { records })
-    expect(carried.cards).toEqual({
-      minted: true,
-      swept: 1,
-      value: 0n,
-      carried: [],
-      dropped: [],
-      subnames: [],
-      subnamesDropped: [],
-      cardRead: true,
-      complete: true,
-    })
-    const minted = decodeCardPayload(fromHex(carried.assembled.tx.payload))!
-    expect(toHex(minted.state.spender)).toBe(dotk.ownerOf(recipient).owner)
+    const swept = await registrar.planTransfer(NAME, recipient)
+    expect(swept.cards.minted).toBe(false)
+    expect(swept.cards.swept).toBe(1)
+    expect(swept.assembled.tx.payload).toBe('')
+    await expect(registrar.planTransfer(NAME, recipient, { records })).rejects.toThrow(/own owner/)
 
     const kept = await registrar.planTransfer(NAME, recipient, { sweep: false })
     expect(kept.cards).toEqual({
@@ -908,6 +964,18 @@ describe('cards', () => {
     // Submitted once: the outpoint is struck off, so a second sweep finds nothing.
     await expect(registrar.planSweep()).rejects.toThrow(/no card/)
     await expect(registrar.planSweep('other')).rejects.toThrow(/no card/)
+  })
+
+  it('takes a live card only for a name that the call names, because the sweep deletes its records', async () => {
+    const old = oldCard()
+    const registrar = new Registrar({
+      dotk: dotkListing([{ ...old.listing, live: true }]),
+      node: nodeWith({ [old.address]: [old.utxo] }),
+      signer: new LocalSigner(),
+      account,
+    })
+    await expect(registrar.planSweep()).rejects.toThrow(/no card/)
+    expect((await registrar.planSweep(NAME)).cards).toBe(1)
   })
 
   /**
@@ -1045,29 +1113,21 @@ describe('cards', () => {
     })
 
     /**
-     * A transfer to another owner retires the card and every subname on it. The buyer mints
-     * their own, so nothing of the seller's claims rides into it.
+     * A transfer to another owner retires the card and every subname on it, and mints no card,
+     * because readers ignore a card on a transaction that changes the owner. The buyer saves their
+     * own afterwards.
      */
-    it("carries no subname of the seller into the buyer's card, and lists what ends", async () => {
+    it('refuses records on a transfer to another owner, and lists what ends', async () => {
       const registrar = holding({ 'sub:pay': pays, url: 'seller' })
-      const plan = await registrar.planTransfer(NAME, recipient, { records: { url: 'buyer' } })
-      expect(mintedRecords(plan)).toEqual({ url: 'buyer' })
-      expect(plan.cards.subnames).toEqual([])
+      const plan = await registrar.planTransfer(NAME, recipient)
+      expect(plan.cards.minted).toBe(false)
       expect(plan.cards.subnamesDropped).toEqual([{ label: 'pay', address: payeeAddress }])
-
-      // What the seller seats for the buyer is what they named, and it is new to that card.
-      const seated = await registrar.planTransfer(NAME, recipient, {
-        records: { url: 'buyer', 'sub:pay': paysSecond },
-      })
-      expect(seated.cards.subnames).toEqual([{ label: 'pay', address: secondAddress, change: 'added' }])
-      // One mark per label: a re-seated entry is added, and never ended beside it.
-      expect(seated.cards.subnamesDropped).toEqual([])
-      expect(mintedRecords(seated)).toEqual({ url: 'buyer', 'sub:pay': paysSecond })
-
-      // Every subname ends there, so a drop names nothing that stays.
+      await expect(registrar.planTransfer(NAME, recipient, { records: { url: 'buyer' } })).rejects.toThrow(
+        /only on a transfer to the name's own owner/
+      )
       await expect(
         registrar.planTransfer(NAME, recipient, { records: { url: 'buyer' }, dropSubnames: ['pay'] })
-      ).rejects.toThrow(/names nothing that stays/)
+      ).rejects.toThrow(/only on a transfer to the name's own owner/)
     })
 
     /**
@@ -1363,9 +1423,7 @@ describe('mergeRecords', () => {
  */
 describe('the gap probes behind planRelease and planRegistration', () => {
   const key = dotk.keyOf(NAME)
-  const bound = (b: string) => b.repeat(32)
-  const neighbours = { predecessor: { lo: bound('11'), hi: key }, successor: { lo: key, hi: bound('ee') } }
-  const covering = { lo: bound('11'), hi: bound('ee') }
+  const covering = served(OPEN_GAP)
 
   /** A read client whose api answers this key's neighbourhood, and knows nothing else. */
   function dotkKey(answer: object) {
@@ -1383,7 +1441,11 @@ describe('the gap probes behind planRelease and planRegistration', () => {
   function nodeBeyondTheDeed(gap: () => Promise<SpendableUtxo[]>): TxNode {
     const inner = fakeNode()
     const deedAddress = deedAddressOfState(registry, deedState(account.owner))
-    return { ...inner, utxosOf: (at) => (at === deedAddress || at === address ? inner.utxosOf(at) : gap()) }
+    return {
+      ...inner,
+      daaScore: async () => BigInt(OPEN),
+      utxosOf: (at) => (at === deedAddress || at === address ? inner.utxosOf(at) : gap()),
+    }
   }
 
   const silentGap = () => new Promise<SpendableUtxo[]>(() => undefined)
@@ -1422,52 +1484,39 @@ describe('the gap probes behind planRelease and planRegistration', () => {
   })
 })
 
-/**
- * Registering, and finishing a registration whose commit landed on its own.
- *
- * The reveal carries no signature of its own, so it can be rebuilt from the PENDING deed and a
- * fresh coin. That is the only way back into a half-landed registration, and what `register`
- * names when the reveal is refused.
- */
+/** Registering, finishing a registration whose commit landed on its own, and taking its stake back. */
 describe('registering a name', () => {
-  /** A gap covering this key, wide enough to hold it at both ends. */
-  function coveringGap(): Gap {
-    const lo = '00'.repeat(32)
-    const hi = 'ff'.repeat(32)
-    const state = encodeGapState(fromHex(lo), fromHex(hi))
-    return {
-      lo,
-      hi,
-      outpoint: { transactionId: 'ba'.repeat(32), index: 0 },
-      amount: BigInt(registry.params.gap_value),
-      scriptPublicKey: toHex(registry.gap.scriptPublicKey(state)),
-      scriptVersion: 0,
-      blockDaaScore: 0n,
-      isCoinbase: false,
-      covenantId: registry.registryCovenantId,
-    }
-  }
+  const SALT = '42'.repeat(32)
+  const options = { covering: served(OPEN_GAP), salt: SALT }
+  const holdingGap = (submitted: Tx[] = []) => nodeWithGaps(fakeNode({ submitted }), OPEN_GAP)
 
-  /** The PENDING deed a commit leaves behind, where `planActivate` has to find it. */
-  function pendingDeed() {
-    const state = encodePendingDeedState(fromHex(dotk.keyOf(NAME)), names.claimOf(NAME, OwnerType.Pubkey, ownerPub))
+  /** What the account commits to under a salt, and the commit that the node holds for it once mined and aged. */
+  const revealOf = (salt = SALT): Reveal => ({
+    name: NAME,
+    ownerType: account.ownerType,
+    owner: account.owner,
+    funderSpk: fromHex(`0000${coin.scriptPublicKey}`),
+    salt: fromHex(salt),
+    card: null,
+  })
+  function commitOf(salt = SALT) {
+    const state = commitStateOf(registry, revealOf(salt))
     return {
-      address: registry.deed.address(dotk.prefix, state).text,
+      address: registry.commit.address(dotk.prefix, state).text,
       utxo: {
-        outpoint: { transactionId: 'ab'.repeat(32), index: 2 },
-        amount: BigInt(registry.params.bond) + BigInt(registry.params.deposit),
-        scriptPublicKey: toHex(registry.deed.scriptPublicKey(state)),
+        outpoint: { transactionId: 'ab'.repeat(32), index: 0 },
+        amount: BigInt(registry.params.commit_stake),
+        scriptPublicKey: toHex(registry.commit.scriptPublicKey(state)),
         scriptVersion: 0,
-        blockDaaScore: 0n,
+        blockDaaScore: BigInt(OPEN - T_COMMIT),
         isCoinbase: false,
-        covenantId: registry.registryCovenantId,
       } satisfies SpendableUtxo,
     }
   }
 
   /** A node also holding these UTXOs at these addresses. */
   function nodeHolding(at: Record<string, SpendableUtxo[]>, submitted: Tx[] = []): TxNode {
-    const inner = fakeNode({ submitted })
+    const inner = holdingGap(submitted)
     return { ...inner, utxosOf: async (a) => at[a] ?? inner.utxosOf(a) }
   }
 
@@ -1490,34 +1539,113 @@ describe('registering a name', () => {
     }
   }
 
-  it('rebuilds the reveal from the deed the commit left, and sends it', async () => {
-    const pending = pendingDeed()
-    const submitted: Tx[] = []
+  it('refuses a wallet that cannot authorize the deed it would mint, or the refund', async () => {
     const signer = new LocalSigner()
-    const registrar = new Registrar({
-      dotk,
-      node: nodeHolding({ [pending.address]: [pending.utxo] }, submitted),
-      signer,
-      account,
-    })
+    signer.supportsOwnerScheme = () => false
+    const { registrar } = registrarWith(holdingGap(), signer)
+    await expect(registrar.planRegistration(NAME, options)).rejects.toThrow(/cannot authorize/)
+    await expect(registrar.planActivate(NAME, options)).rejects.toThrow(/cannot authorize/)
+    await expect(registrar.planCommitRefund({ commitment: '11'.repeat(32) })).rejects.toThrow(/cannot authorize/)
+  })
 
-    const plan = await registrar.planActivate(NAME)
+  it('builds the reveal on the commit and on its change, and prices both', async () => {
+    const plan = await registrarWith(holdingGap()).registrar.planRegistration(NAME, options)
+    const commit = plan.commit.assembled
+    const txid = transactionId(commit.tx)
+    const { inputs, outputs, payload } = plan.reveal.assembled.tx
+    expect(commit.tx.outputs[0]).toMatchObject({
+      value: BigInt(registry.params.commit_stake),
+      scriptPublicKey: commitOf().utxo.scriptPublicKey,
+    })
+    expect(inputs.slice(1).map((i) => i.previousOutpoint)).toEqual([
+      { transactionId: txid, index: 0 },
+      { transactionId: txid, index: commit.changeIndex },
+    ])
+    expect(plan.salt).toBe(SALT)
+    expect(plan.deed).toBe(deedAddressOfState(registry, deedState(account.owner)))
+    expect(plan.tier).toBe(BigInt(feeForName(registry.params, NAME)))
+    expect(plan.locked).toBe(BigInt(registry.params.bond) + BigInt(registry.params.gap_value))
+    expect(plan.fee).toBe(commit.fee + plan.reveal.assembled.fee)
+    expect(outputs).toHaveLength(5)
+    expect(payload).toBe('')
+  })
+
+  it('takes a random salt where the caller gives none, and mints a card for the records it is given', async () => {
+    const { registrar } = registrarWith(holdingGap())
+    const given = { covering: options.covering, records: { url: 'mine' } }
+    const plan = await registrar.planRegistration(NAME, given)
+    expect(plan.salt).toMatch(/^[0-9a-f]{64}$/)
+    expect((await registrar.planRegistration(NAME, given)).salt).not.toBe(plan.salt)
+    const { tx } = plan.reveal.assembled
+    expect(tx.outputs[1]!.value).toBe(BigInt(CARD_VALUE))
+    const minted = decodeCardPayload(fromHex(tx.payload))!
+    expect(decodeRecords(minted.blob)).toEqual(given.records)
+    expect(toHex(minted.state.spender)).toBe(account.owner)
+  })
+
+  it('refuses a covering gap that the node does not hold', async () => {
+    const { registrar } = registrarWith(holdingGap())
+    const other = { covering: { ...options.covering, count: 4, next: 4 } }
+    await expect(registrar.planRegistration(NAME, other)).rejects.toThrow(/holds no covering gap/)
+  })
+
+  it('refuses both halves until the node reports open_daa, and where it reports no score', async () => {
+    const early = {
+      ...nodeHolding({ [commitOf().address]: [commitOf().utxo] }),
+      daaScore: async () => BigInt(OPEN - 1),
+    }
+    const { registrar } = registrarWith(early)
+    const refusal = await registrar.planRegistration(NAME, options).catch((e: unknown) => e)
+    expect(refusal).toBeInstanceOf(RegistrationNotOpenError)
+    expect(refusal).toMatchObject({ openDaa: BigInt(OPEN), virtualDaa: BigInt(OPEN - 1) })
+    await expect(registrar.register(NAME, options)).rejects.toThrow(RegistrationNotOpenError)
+    await expect(registrar.planActivate(NAME, options)).rejects.toThrow(RegistrationNotOpenError)
+
+    const blind = registrarWith({ ...early, daaScore: undefined } as unknown as TxNode).registrar
+    await expect(blind.planRegistration(NAME, options)).rejects.toThrow(/no virtual DAA score/)
+  })
+
+  it('rebuilds the reveal from the salt and the commit on the node, and sends it', async () => {
+    const commit = commitOf()
+    const submitted: Tx[] = []
+    const { registrar, signer } = registrarWith(nodeHolding({ [commit.address]: [commit.utxo] }, submitted))
+    const plan = await registrar.planActivate(NAME, options)
     expect(plan.name).toBe(NAME)
     expect(plan.deed).toBe(deedAddressOfState(registry, deedState(account.owner)))
     expect(plan.tier).toBe(BigInt(feeForName(registry.params, NAME)))
-    expect(plan.assembled.tx.inputs[0]!.previousOutpoint).toEqual(pending.utxo.outpoint)
-    // The preimage is the whole authorization, so the deed's own seat is signed by nobody.
+    expect(plan.assembled.tx.inputs[1]!.previousOutpoint).toEqual(commit.utxo.outpoint)
+    // The preimage authorizes both covenant seats, so the owner signs neither.
     expect(plan.ownerSigInputs).toEqual([])
-    expect(plan.assembled.tx.outputs[0]!.value).toBe(BigInt(registry.params.bond))
-
-    signer.tx = plan.assembled.tx
+    ;(signer as LocalSigner).tx = plan.assembled.tx
     expect(await registrar.submit(plan)).toMatch(/^[0-9a-f]{64}$/)
     expect(submitted).toHaveLength(1)
+
+    // The commit is spent now, and a second reveal on it waits.
+    await expect(registrar.planActivate(NAME, options)).rejects.toThrow(/the commit is spent by a transaction/)
   })
 
-  it('says so when no pending deed of this account is there to finish', async () => {
-    const { registrar } = registrarWith(fakeNode())
-    await expect(registrar.planActivate(NAME)).rejects.toThrow(/no PENDING deed/)
+  /** Anyone can pay a gap's address or a commit's, and such a coin is neither. */
+  it('passes over what a stranger paid to the address of the gap or of the commit', async () => {
+    const commit = commitOf()
+    const planted = { transactionId: 'ee'.repeat(32), index: 0 }
+    const inner = nodeHolding({ [commit.address]: [{ ...commit.utxo, outpoint: planted, amount: 1n }, commit.utxo] })
+    const gapAddress = registry.gap.address(dotk.prefix, encodeGapState(OPEN_GAP)).text
+    const node: TxNode = {
+      ...inner,
+      utxosOf: async (a) => {
+        const held = await inner.utxosOf(a)
+        return a === gapAddress ? [{ ...held[0]!, outpoint: planted, covenantId: null }, ...held] : held
+      },
+    }
+    const { tx } = (await registrarWith(node).registrar.planActivate(NAME, options)).assembled
+    expect(tx.inputs.map((i) => i.previousOutpoint)).not.toContainEqual(planted)
+  })
+
+  it('says so when no commit of this account is there to finish, or no salt says which', async () => {
+    const { registrar } = registrarWith(holdingGap())
+    await expect(registrar.planActivate(NAME, options)).rejects.toThrow(/holds no commit/)
+    const bare = registrar.planActivate.bind(registrar) as (name: string) => Promise<unknown>
+    await expect(bare(NAME)).rejects.toThrow(/needs the salt/)
   })
 
   /**
@@ -1525,23 +1653,19 @@ describe('registering a name', () => {
    * sent, so a wallet refusal leaves the name free rather than committed to and unrevealed.
    */
   it('takes both signatures before the commit is sent', async () => {
-    const gap = coveringGap()
     const submitted: Tx[] = []
-    const node = nodeHolding({}, submitted)
-    const planner = new Registrar({ dotk, node, signer: new LocalSigner(), account })
-    const planned = await planner.planRegistration(NAME, { gap })
-
-    const wallet = new ScriptedSigner([planned.commit.assembled.tx, planned.reveal.assembled.tx], 2)
+    const node = holdingGap(submitted)
+    const wallet = walletFor(await planned(), 2)
     const registrar = new Registrar({ dotk, node, signer: wallet, account })
-    await expect(registrar.register(NAME, { gap })).rejects.toThrow(/the user said no/)
+    await expect(registrar.register(NAME, options)).rejects.toThrow(/the user said no/)
     expect(wallet.prompts).toBe(2)
     expect(submitted).toEqual([])
   })
 
   /**
-   * A node on which the commit mines only after `probes` questions about the PENDING deed. Until
-   * then the address holds only `before`, a deed some other commit left. `log` records each
-   * probe and each submission in the order the node saw them.
+   * A node on which the commit mines only after `probes` questions about its address. Until then
+   * the address holds only `before`, another commit to the same reveal. `log` records each probe
+   * and each submission in the order the node saw them.
    */
   function miningNode(
     planned: RegistrationPlanned,
@@ -1555,22 +1679,22 @@ describe('registering a name', () => {
       onProbe?: (probe: number) => Promise<void>
     } = {}
   ) {
-    const pending = pendingDeed()
-    const newborn = { ...pending.utxo, outpoint: planned.reveal.assembled.tx.inputs[0]!.previousOutpoint }
+    const commit = commitOf(planned.salt)
+    const mined = { ...commit.utxo, outpoint: planned.reveal.assembled.tx.inputs[1]!.previousOutpoint }
     const submitted: Tx[] = []
     const log: string[] = []
     let probes = 0
-    const inner = fakeNode({ submitted })
+    const inner = holdingGap(submitted)
     const node: TxNode = {
       ...inner,
       utxosOf: async (a) => {
         if (a === address && over.coins && log.includes('submit')) return over.coins
-        if (a !== pending.address) return inner.utxosOf(a)
+        if (a !== commit.address) return inner.utxosOf(a)
         const probe = ++probes
         log.push('probe')
         await over.onProbe?.(probe)
         if (over.fail?.(probe)) throw new Error('connect ECONNREFUSED 127.0.0.1:18210')
-        return log.includes('submit') && probe > (over.probes ?? 0) ? [newborn] : (over.before ?? [])
+        return log.includes('submit') && probe > (over.probes ?? 0) ? [mined] : (over.before ?? [])
       },
       submit: async (tx, options) => {
         log.push('submit')
@@ -1582,57 +1706,79 @@ describe('registering a name', () => {
     return { node, submitted, log, probes: () => probes }
   }
 
-  /** A registration planned on a node that shows no deed, so the plan is what the test controls. */
-  async function planned(): Promise<{ gap: Gap; plan: RegistrationPlanned }> {
-    const gap = coveringGap()
-    const planner = new Registrar({ dotk, node: nodeHolding({}), signer: new LocalSigner(), account })
-    return { gap, plan: await planner.planRegistration(NAME, { gap }) }
+  /** A registration planned on a node that shows no commit. The salt fixes it, so `register` plans the same one. */
+  function planned(salt = SALT): Promise<RegistrationPlanned> {
+    return registrarWith(holdingGap()).registrar.planRegistration(NAME, { ...options, salt })
   }
 
   function walletFor(plan: RegistrationPlanned, refuseAt = 0): ScriptedSigner {
     return new ScriptedSigner([plan.commit.assembled.tx, plan.reveal.assembled.tx], refuseAt)
   }
 
-  const quick = { minedPollMs: 1, minedTimeoutMs: 1_000 }
+  const quick = { ...options, minedPollMs: 1, minedTimeoutMs: 1_000 }
 
   afterEach(() => {
     vi.useRealTimers()
   })
 
   it('sends the commit, waits for it to be mined, and only then sends the reveal', async () => {
-    const { gap, plan } = await planned()
-    // A deed of another commit at the same address is not this one mined.
-    const stale = { ...pendingDeed().utxo, outpoint: { transactionId: 'ab'.repeat(32), index: 2 } }
-    const mining = miningNode(plan, { probes: 3, before: [stale] })
+    const plan = await planned()
+    // Another commit at the same address is not this one mined.
+    const mining = miningNode(plan, { probes: 3, before: [commitOf().utxo] })
     const registrar = new Registrar({ dotk, node: mining.node, signer: walletFor(plan), account })
-    const sent = await registrar.register(NAME, { gap, ...quick })
+    const sent = await registrar.register(NAME, quick)
     expect(sent.commit).toMatch(/^[0-9a-f]{64}$/)
     expect(mining.log).toEqual(['submit', 'probe', 'probe', 'probe', 'probe', 'submit'])
     expect(mining.submitted).toHaveLength(2)
-    expect(mining.submitted[0]!.inputs[0]!.previousOutpoint).toEqual(gap.outpoint)
     expect(mining.submitted[1]!.outputs[0]!.value).toBe(BigInt(registry.params.bond))
   })
 
+  it('holds the reveal until the commit aged t_commit', async () => {
+    const plan = await planned()
+    let daa = OPEN
+    // Mined at `OPEN - T_COMMIT + 3`, and each probe finds the chain one block on.
+    const mining = miningNode(plan, {
+      onProbe: async () => {
+        daa++
+      },
+    })
+    const late: TxNode = {
+      ...mining.node,
+      daaScore: async () => BigInt(daa),
+      utxosOf: async (a) =>
+        (await mining.node.utxosOf(a)).map((u) =>
+          a === commitOf().address ? { ...u, blockDaaScore: u.blockDaaScore + 3n } : u
+        ),
+    }
+    const registrar = new Registrar({ dotk, node: late, signer: walletFor(plan), account })
+    await registrar.register(NAME, quick)
+    expect(mining.log).toEqual(['submit', 'probe', 'probe', 'probe', 'submit'])
+  })
+
   it('asks again after a node call fails during the wait', async () => {
-    const { gap, plan } = await planned()
+    const plan = await planned()
     const mining = miningNode(plan, { probes: 0, fail: (probe) => probe === 1 })
     const registrar = new Registrar({ dotk, node: mining.node, signer: walletFor(plan), account })
-    await registrar.register(NAME, { gap, ...quick })
+    await registrar.register(NAME, quick)
     expect(mining.log).toEqual(['submit', 'probe', 'probe', 'submit'])
   })
 
   it('holds the reveal back and says how to finish when the commit is not mined in time', async () => {
-    const { gap, plan } = await planned()
+    const plan = await planned()
     const mining = miningNode(plan, { probes: Infinity })
     const registrar = new Registrar({ dotk, node: mining.node, signer: walletFor(plan), account })
-    const e = await registrar.register(NAME, { gap, minedPollMs: 1, minedTimeoutMs: 30 }).catch((e: unknown) => e)
+    const e = await registrar
+      .register(NAME, { ...options, minedPollMs: 1, minedTimeoutMs: 30 })
+      .catch((e: unknown) => e)
     expect(e).toBeInstanceOf(CommitNotMinedError)
     expect(e).toBeInstanceOf(TxError)
     const error = e as CommitNotMinedError
     expect(error.nameOf).toBe(NAME)
-    expect(error.commit).toBe(plan.reveal.assembled.tx.inputs[0]!.previousOutpoint.transactionId)
+    expect(error.commit).toBe(plan.reveal.assembled.tx.inputs[1]!.previousOutpoint.transactionId)
+    expect(error.salt).toBe(SALT)
     expect(error.timeoutMs).toBe(30)
-    expect(error.message).toMatch(/planActivate\('kaspa'\)/)
+    expect(error.message).toContain(`planActivate('${NAME}', { salt: '${SALT}' })`)
+    expect(error.message).toContain('planCommitRefund')
     // Every probe answered, so no failure is the cause.
     expect(error.cause).toBeUndefined()
     expect(mining.submitted).toHaveLength(1)
@@ -1640,10 +1786,12 @@ describe('registering a name', () => {
   })
 
   it('keeps the failure of the last question as the cause', async () => {
-    const { gap, plan } = await planned()
+    const plan = await planned()
     const mining = miningNode(plan, { probes: Infinity, fail: () => true })
     const registrar = new Registrar({ dotk, node: mining.node, signer: walletFor(plan), account })
-    const e = await registrar.register(NAME, { gap, minedPollMs: 1, minedTimeoutMs: 10 }).catch((e: unknown) => e)
+    const e = await registrar
+      .register(NAME, { ...options, minedPollMs: 1, minedTimeoutMs: 10 })
+      .catch((e: unknown) => e)
     expect(e).toBeInstanceOf(CommitNotMinedError)
     expect((e as Error).cause).toBeInstanceOf(NodeError)
     expect(mining.submitted).toHaveLength(1)
@@ -1651,10 +1799,10 @@ describe('registering a name', () => {
 
   it('waits two seconds between questions and two minutes in all, by default', async () => {
     vi.useFakeTimers()
-    const { gap, plan } = await planned()
+    const plan = await planned()
     const mining = miningNode(plan, { probes: Infinity })
     const registrar = new Registrar({ dotk, node: mining.node, signer: walletFor(plan), account })
-    const outcome = registrar.register(NAME, { gap }).catch((e: unknown) => e)
+    const outcome = registrar.register(NAME, options).catch((e: unknown) => e)
     await vi.advanceTimersByTimeAsync(DEFAULT_COMMIT_MINED_TIMEOUT_MS)
     const e = await outcome
     expect(e).toBeInstanceOf(CommitNotMinedError)
@@ -1665,40 +1813,32 @@ describe('registering a name', () => {
   })
 
   it("ends the wait on the caller's cancel, with their reason and no reveal sent", async () => {
-    const { gap, plan } = await planned()
+    const plan = await planned()
     const controller = new AbortController()
     const reason = new Error('the user closed the panel')
     const mining = miningNode(plan, { probes: Infinity })
     const registrar = new Registrar({ dotk, node: mining.node, signer: walletFor(plan), account })
     // The pause between two probes is a minute, so the cancel lands inside it.
-    const outcome = registrar.register(NAME, { gap, minedPollMs: 60_000, signal: controller.signal })
+    const outcome = registrar.register(NAME, { ...options, minedPollMs: 60_000, signal: controller.signal })
     await vi.waitFor(() => expect(mining.probes()).toBe(1))
     controller.abort(reason)
     await expect(outcome).rejects.toBe(reason)
     expect(mining.log).toEqual(['submit', 'probe'])
   })
 
-  it('chains the reveal through the mempool without a wait when the caller asks for it', async () => {
-    const { gap, plan } = await planned()
-    const mining = miningNode(plan, { probes: Infinity })
-    const registrar = new Registrar({ dotk, node: mining.node, signer: walletFor(plan), account })
-    await registrar.register(NAME, { gap, chainThroughMempool: true })
-    expect(mining.log).toEqual(['submit', 'submit'])
-  })
-
   it('refuses a wait that makes no sense before the wallet is asked', async () => {
-    const { gap, plan } = await planned()
+    const plan = await planned()
     const mining = miningNode(plan)
     const wallet = walletFor(plan)
     const registrar = new Registrar({ dotk, node: mining.node, signer: wallet, account })
-    await expect(registrar.register(NAME, { gap, minedPollMs: 0 })).rejects.toThrow(/minedPollMs/)
-    await expect(registrar.register(NAME, { gap, minedTimeoutMs: Number.NaN })).rejects.toThrow(/minedTimeoutMs/)
+    await expect(registrar.register(NAME, { ...options, minedPollMs: 0 })).rejects.toThrow(/minedPollMs/)
+    await expect(registrar.register(NAME, { ...options, minedTimeoutMs: Number.NaN })).rejects.toThrow(/minedTimeoutMs/)
     expect(wallet.prompts).toBe(0)
     expect(mining.log).toEqual([])
   })
 
   it('waits for the commit between two submits of its own', async () => {
-    const { plan } = await planned()
+    const plan = await planned()
     const mining = miningNode(plan, { probes: 1 })
     const signer = new LocalSigner()
     const registrar = new Registrar({ dotk, node: mining.node, signer, account })
@@ -1711,8 +1851,8 @@ describe('registering a name', () => {
   })
 
   it('keeps the commit change from another plan while it holds the reveal', async () => {
-    const { gap, plan } = await planned()
-    const funding = plan.reveal.assembled.tx.inputs[1]!.previousOutpoint
+    const plan = await planned()
+    const funding = plan.reveal.assembled.tx.inputs[2]!.previousOutpoint
     const change: SpendableUtxo = {
       ...coin,
       outpoint: funding,
@@ -1727,21 +1867,21 @@ describe('registering a name', () => {
       },
     })
     const registrar = new Registrar({ dotk, node: mining.node, signer: walletFor(plan), account })
-    await registrar.register(NAME, { gap, ...quick })
+    await registrar.register(NAME, quick)
     expect(during).toBeInstanceOf(InsufficientFundingError)
     expect(mining.submitted).toHaveLength(2)
 
     // A wait that runs out lets the change go, so another plan can fund from it.
     const stalled = miningNode(plan, { probes: Infinity, coins: [change] })
     const again = new Registrar({ dotk, node: stalled.node, signer: walletFor(plan), account })
-    await expect(again.register(NAME, { gap, minedPollMs: 1, minedTimeoutMs: 5 })).rejects.toBeInstanceOf(
+    await expect(again.register(NAME, { ...options, minedPollMs: 1, minedTimeoutMs: 5 })).rejects.toBeInstanceOf(
       CommitNotMinedError
     )
     await expect(again.planTransfer(NAME, recipient)).resolves.toBeDefined()
   })
 
   it('ends a probe that hangs at the deadline of the wait', async () => {
-    const { plan } = await planned()
+    const plan = await planned()
     const mining = miningNode(plan, { onProbe: () => new Promise(() => undefined) })
     const registrar = new Registrar({ dotk, node: mining.node, signer: new LocalSigner(), account, timeoutMs: null })
     const e = await registrar.waitForCommit(plan, { minedPollMs: 1, minedTimeoutMs: 20 }).catch((e: unknown) => e)
@@ -1750,15 +1890,15 @@ describe('registering a name', () => {
   })
 
   it('sends no reveal when the node answers another id for the commit', async () => {
-    const { gap, plan } = await planned()
+    const plan = await planned()
     const mining = miningNode(plan, { submit: async () => 'cc'.repeat(32) })
     const registrar = new Registrar({ dotk, node: mining.node, signer: walletFor(plan), account })
-    await expect(registrar.register(NAME, { gap, ...quick })).rejects.toThrow(/did not send the reveal/)
+    await expect(registrar.register(NAME, quick)).rejects.toThrow(/did not send the reveal/)
     expect(mining.log).toEqual(['submit'])
   })
 
   it('refuses to wait on a registration another account planned', async () => {
-    const { plan } = await planned()
+    const plan = await planned()
     const other = schnorr.getPublicKey(schnorr.utils.randomSecretKey())
     const stranger: Account = {
       address: encodeAddress('kaspatest', Version.PubKey, other),
@@ -1772,7 +1912,7 @@ describe('registering a name', () => {
   })
 
   it('gives up on its own when called directly', async () => {
-    const { plan } = await planned()
+    const plan = await planned()
     const mining = miningNode(plan, { probes: Infinity })
     const registrar = new Registrar({ dotk, node: mining.node, signer: new LocalSigner(), account })
     await expect(registrar.waitForCommit(plan, { minedPollMs: 1, minedTimeoutMs: 5 })).rejects.toBeInstanceOf(
@@ -1781,7 +1921,7 @@ describe('registering a name', () => {
   })
 
   it('answers a signal that is already aborted with its reason, before it asks the node', async () => {
-    const { plan } = await planned()
+    const plan = await planned()
     const mining = miningNode(plan)
     const registrar = new Registrar({ dotk, node: mining.node, signer: new LocalSigner(), account })
     const reason = new Error('gone')
@@ -1790,7 +1930,7 @@ describe('registering a name', () => {
   })
 
   it('asks the node once when the wait has no time at all, and refuses a limit no timer holds', async () => {
-    const { plan } = await planned()
+    const plan = await planned()
     const mining = miningNode(plan, { probes: Infinity })
     const registrar = new Registrar({ dotk, node: mining.node, signer: new LocalSigner(), account })
     await expect(registrar.waitForCommit(plan, { minedTimeoutMs: 0 })).rejects.toBeInstanceOf(CommitNotMinedError)
@@ -1800,7 +1940,7 @@ describe('registering a name', () => {
   })
 
   it('ends the wait on a cancel that lands while the node is being asked', async () => {
-    const { plan } = await planned()
+    const plan = await planned()
     const controller = new AbortController()
     const reason = new Error('gone')
     const mining = miningNode(plan, {
@@ -1813,30 +1953,56 @@ describe('registering a name', () => {
   })
 
   it('keeps the change struck when the reveal has no known outcome', async () => {
-    const { gap, plan } = await planned()
-    const funding = plan.reveal.assembled.tx.inputs[1]!.previousOutpoint
+    const plan = await planned()
+    const funding = plan.reveal.assembled.tx.inputs[2]!.previousOutpoint
     const change: SpendableUtxo = {
       ...coin,
       outpoint: funding,
       amount: plan.commit.assembled.tx.outputs[funding.index]!.value,
     }
+    const coins = [change]
     let sends = 0
     const mining = miningNode(plan, {
-      coins: [change],
+      coins,
       submit: async (tx) => {
         if (++sends === 2) throw new Error('connect ECONNREFUSED 127.0.0.1:18210')
         return transactionId(tx)
       },
     })
     const registrar = new Registrar({ dotk, node: mining.node, signer: walletFor(plan), account })
-    await expect(registrar.register(NAME, { gap, ...quick })).rejects.toThrow(/planActivate/)
+    await expect(registrar.register(NAME, quick)).rejects.toThrow(/planActivate/)
     await expect(registrar.planTransfer(NAME, recipient)).rejects.toBeInstanceOf(InsufficientFundingError)
+    await expect(registrar.planCommitRefund({ commitment: toHex(revealCommitment(revealOf(SALT))) })).rejects.toThrow(
+      /Call resync\(\)/
+    )
+    // The commit itself is not struck, so another coin finishes the registration.
+    coins.push({ ...coin, outpoint: { transactionId: 'bc'.repeat(32), index: 0 } })
+    const again = await registrar.planActivate(NAME, options)
+    expect(again.assembled.tx.inputs[1]!.previousOutpoint.transactionId).toBe(transactionId(plan.commit.assembled.tx))
+    coins.pop()
     registrar.resync()
     await expect(registrar.planTransfer(NAME, recipient)).resolves.toBeDefined()
   })
 
+  it('keeps the salt when the outcome of the commit is unknown, and not when a node refused it', async () => {
+    const plan = await planned()
+    const failing = async (message: string) => {
+      const mining = miningNode(plan, {
+        submit: async () => {
+          throw new Error(message)
+        },
+      })
+      const registrar = new Registrar({ dotk, node: mining.node, signer: walletFor(plan), account })
+      return registrar.register(NAME, quick).catch((e: unknown) => e as Error)
+    }
+    const unknown = (await failing('connect ECONNREFUSED 127.0.0.1:18210')) as Error
+    expect(unknown.message).toContain(`planActivate('${NAME}', { salt: '${SALT}' }) with the \`records\``)
+    expect(unknown.cause).toBeInstanceOf(NodeError)
+    expect(await failing('transaction is already in the mempool')).toBeInstanceOf(SubmitError)
+  })
+
   it('names the way back in when the reveal is refused after the commit lands', async () => {
-    const { gap, plan } = await planned()
+    const plan = await planned()
     let sends = 0
     const mining = miningNode(plan, {
       submit: async (tx) => {
@@ -1845,10 +2011,88 @@ describe('registering a name', () => {
       },
     })
     const registrar = new Registrar({ dotk, node: mining.node, signer: walletFor(plan), account })
-    const e = await registrar.register(NAME, { gap, ...quick }).catch((e: unknown) => e)
+    const e = await registrar.register(NAME, quick).catch((e: unknown) => e)
     expect(e).not.toBeInstanceOf(CommitNotMinedError)
     expect((e as Error).message).toMatch(/a node refused its reveal.*planActivate/)
     expect(sends).toBe(2)
+  })
+})
+
+/** The commit covenant holds a refund's fee to `refund_fee`, and its one output returns the rest. */
+describe('refunding a commit', () => {
+  const salt = '42'.repeat(32)
+  const reveal: Reveal = {
+    name: NAME,
+    ownerType: account.ownerType,
+    owner: account.owner,
+    funderSpk: fromHex(`0000${coin.scriptPublicKey}`),
+    salt: fromHex(salt),
+    card: null,
+  }
+  const commitment = toHex(revealCommitment(reveal))
+  const state = commitStateOf(registry, reveal)
+  const stake = BigInt(registry.params.commit_stake)
+  const at = registry.commit.address(dotk.prefix, state).text
+  const utxo: SpendableUtxo = {
+    ...coin,
+    outpoint: { transactionId: 'ab'.repeat(32), index: 0 },
+    amount: stake,
+    scriptPublicKey: toHex(registry.commit.scriptPublicKey(state)),
+  }
+  const holding = (submitted: Tx[] = []): TxNode => {
+    const inner = fakeNode({ submitted })
+    return { ...inner, utxosOf: async (a) => (a === at ? [utxo] : inner.utxosOf(a)) }
+  }
+
+  it('returns the stake less its fee, before the registry opens too', async () => {
+    const submitted: Tx[] = []
+    const { registrar, signer } = registrarWith(holding(submitted))
+    const plan = await registrar.planCommitRefund({ commitment })
+    expect(plan.fee).toBeLessThanOrEqual(BigInt(registry.params.refund_fee))
+    expect(plan.returned).toBe(stake - plan.fee)
+    expect(plan.assembled.tx.outputs).toEqual([
+      { value: stake + coin.amount - plan.fee, scriptPublicKey: coin.scriptPublicKey, scriptVersion: 0 },
+    ])
+    ;(signer as LocalSigner).tx = plan.assembled.tx
+    await registrar.submit(plan)
+    expect(submitted).toHaveLength(1)
+  })
+
+  it('takes the oldest commit that the api lists for this account', async () => {
+    const listed = (commitment: string, funderSpk: string, acceptedDaa: number) => ({
+      txid: utxo.outpoint.transactionId,
+      index: 0,
+      commitment,
+      funderSpk,
+      value: Number(stake),
+      acceptedDaa,
+      maturesDaa: acceptedDaa + T_COMMIT,
+    })
+    const mine = `0000${coin.scriptPublicKey}`
+    const commits = [
+      listed('11'.repeat(32), mine, 9),
+      listed(commitment, mine, 5),
+      listed('22'.repeat(32), `0000${toHex(scriptPublicKeyOf(recipient, dotk))}`, 1),
+    ]
+    const serving = (commits: object[]) => {
+      const fetchFn: typeof fetch = async (input) => {
+        expect(urlOf(input)).toMatch(/\/commits$/)
+        return Response.json({ address, commits, registryCovenantId: registry.registryCovenantId })
+      }
+      const client = new Dotk({ api: 'http://x', fetch: fetchFn, network: 'testnet-10' })
+      return new Registrar({ dotk: client, node: holding(), signer: new LocalSigner(), account })
+    }
+    expect((await serving(commits).planCommitRefund()).commitment).toBe(commitment)
+    await expect(serving(commits.slice(2)).planCommitRefund()).rejects.toThrow(/lists no commit/)
+  })
+
+  it('refuses a commit that the node does not hold, and an account without a coin beside it', async () => {
+    const { registrar } = registrarWith(holding())
+    await expect(registrar.planCommitRefund({ commitment: '11'.repeat(32) })).rejects.toThrow(/holds no commit/)
+    await expect(registrar.planCommitRefund()).rejects.toThrow(/needs an `api`/)
+    const inner = fakeNode({ coins: [] })
+    const poor = registrarWith({ ...inner, utxosOf: async (a) => (a === at ? [utxo] : inner.utxosOf(a)) }).registrar
+    await expect(poor.planCommitRefund({ commitment })).rejects.toThrow(/holds none/)
   })
 })
 
@@ -1860,22 +2104,6 @@ describe('registering a name', () => {
  */
 describe('the seats a submission spent', () => {
   const second: SpendableUtxo = { ...coin, outpoint: { transactionId: 'dd'.repeat(32), index: 2 } }
-  const key = dotk.keyOf(NAME)
-  function gapAt(lo: string, hi: string, seed: string): Gap {
-    const state = encodeGapState(fromHex(lo), fromHex(hi))
-    return {
-      lo,
-      hi,
-      outpoint: { transactionId: seed.repeat(32), index: 0 },
-      amount: BigInt(registry.params.gap_value),
-      scriptPublicKey: toHex(registry.gap.scriptPublicKey(state)),
-      scriptVersion: 0,
-      blockDaaScore: 0n,
-      isCoinbase: false,
-      covenantId: registry.registryCovenantId,
-    }
-  }
-  const neighbours = { pred: gapAt('00'.repeat(32), key, 'ba'), succ: gapAt(key, 'ff'.repeat(32), 'bc') }
   const other = 'other'
 
   it('refuses to plan on a deed one of its own submissions already spends', async () => {
@@ -1906,22 +2134,34 @@ describe('the seats a submission spent', () => {
     await expect(registrar.planTransfer(NAME, recipient)).resolves.toBeDefined()
   })
 
-  it('refuses a gap a release already spent, whether a caller passes it or a plan reaches it', async () => {
-    const { registrar, signer } = registrarWith(nodeHoldingAlso(other, { coins: [coin, second] }))
+  it('refuses a gap a release already spent, whether a caller names it or a plan reaches it', async () => {
+    const node = nodeWithGaps(nodeHoldingAlso(other, { coins: [coin, second] }), LOWER, UPPER)
+    const { registrar, signer } = registrarWith(node)
     const release = await registrar.planRelease(NAME, { neighbours })
     ;(signer as LocalSigner).tx = release.assembled.tx
     await registrar.submit(release)
     await expect(registrar.planRelease(other, { neighbours })).rejects.toThrow(/wait for it to confirm/)
-    await expect(registrar.planRegistration(other, { gap: neighbours.pred })).rejects.toThrow(/wait for it to confirm/)
+    await expect(registrar.planRegistration(other, { covering: neighbours.predecessor })).rejects.toThrow(
+      /wait for it to confirm/
+    )
   })
 
-  /** A bound that is not hex is refused as this package's own error, never as a bare TypeError. */
-  it('refuses a neighbour whose bound is not hex, as a TxError', async () => {
-    const { registrar } = registrarWith(fakeNode())
-    const odd = { pred: { ...neighbours.pred, lo: 'zz' }, succ: neighbours.succ }
-    const e = await registrar.planRelease(NAME, { neighbours: odd }).catch((e: unknown) => e)
-    expect(e).toBeInstanceOf(TxError)
-    expect((e as Error).message).toMatch(/gap lo/)
+  /** A gap that is not one is refused as this package's own error, never as a bare TypeError. */
+  it('refuses a neighbour that is not a gap as the api serves it, by name', async () => {
+    const { registrar } = registrarWith(nodeWithGaps(fakeNode(), LOWER, UPPER))
+    const { predecessor, successor } = neighbours
+    const given: [object, RegExp][] = [
+      [{ predecessor: { ...predecessor, lo: 'zz' }, successor }, /gap lo/],
+      [{ predecessor: { lo: predecessor.lo, hi: predecessor.hi }, successor }, /predecessor gap must carry/],
+      [{ predecessor: { ...predecessor, count: 1.5 }, successor }, /predecessor gap must carry/],
+      [{ pred: predecessor, succ: successor }, /predecessor gap must carry/],
+      [{ predecessor: { ...predecessor, next: 2 }, successor }, /holds no predecessor gap/],
+    ]
+    for (const [odd, words] of given) {
+      const e = await registrar.planRelease(NAME, { neighbours: odd as typeof neighbours }).catch((e: unknown) => e)
+      expect(e).toBeInstanceOf(TxError)
+      expect((e as Error).message).toMatch(words)
+    }
   })
 
   /** What a node reports is decoded as this package's own refusal, on the plan and on the send. */
@@ -1937,61 +2177,17 @@ describe('the seats a submission spent', () => {
     const planned = await oddDeed.registrar.planTransfer(NAME, recipient).catch((e: unknown) => e)
     expect(planned).toBeInstanceOf(DotkError)
   })
-
-  it('refuses a pair of neighbours under the wrong field names, by name', async () => {
-    const { registrar } = registrarWith(fakeNode())
-    const wrong = { predecessor: neighbours.pred, successor: neighbours.succ } as unknown as typeof neighbours
-    await expect(registrar.planRelease(NAME, { neighbours: wrong })).rejects.toThrow(/must carry `pred` and `succ`/)
-  })
-
-  it('refuses a PENDING deed an activation already spends', async () => {
-    const state = encodePendingDeedState(fromHex(key), names.claimOf(NAME, OwnerType.Pubkey, ownerPub))
-    const at = registry.deed.address(dotk.prefix, state).text
-    const pending: SpendableUtxo = {
-      outpoint: { transactionId: 'ab'.repeat(32), index: 2 },
-      amount: BigInt(registry.params.bond) + BigInt(registry.params.deposit),
-      scriptPublicKey: toHex(registry.deed.scriptPublicKey(state)),
-      scriptVersion: 0,
-      blockDaaScore: 0n,
-      isCoinbase: false,
-      covenantId: registry.registryCovenantId,
-    }
-    const inner = fakeNode({ coins: [coin, second] })
-    const node: TxNode = { ...inner, utxosOf: async (a) => (a === at ? [pending] : inner.utxosOf(a)) }
-    const { registrar, signer } = registrarWith(node)
-    const first = await registrar.planActivate(NAME)
-    ;(signer as LocalSigner).tx = first.assembled.tx
-    await registrar.submit(first)
-    await expect(registrar.planActivate(NAME)).rejects.toThrow(/wait for it to confirm/)
-  })
 })
 
 /** A release pays its fee from what it frees, and a coin of any size binds the change. */
 describe('a release from a wallet that holds almost nothing', () => {
-  const key = dotk.keyOf(NAME)
-  function gapAt(lo: string, hi: string, seed: string): Gap {
-    const state = encodeGapState(fromHex(lo), fromHex(hi))
-    return {
-      lo,
-      hi,
-      outpoint: { transactionId: seed.repeat(32), index: 0 },
-      amount: BigInt(registry.params.gap_value),
-      scriptPublicKey: toHex(registry.gap.scriptPublicKey(state)),
-      scriptVersion: 0,
-      blockDaaScore: 0n,
-      isCoinbase: false,
-      covenantId: registry.registryCovenantId,
-    }
-  }
-  const neighbours = { pred: gapAt('00'.repeat(32), key, 'ba'), succ: gapAt(key, 'ff'.repeat(32), 'bc') }
-
   it('builds on a coin smaller than the fee, and refuses an empty wallet with the remedy', async () => {
     const tiny: SpendableUtxo = { ...coin, amount: 1_000n }
-    const funded = registrarWith(fakeNode({ coins: [tiny] })).registrar
+    const funded = registrarWith(nodeWithGaps(fakeNode({ coins: [tiny] }), LOWER, UPPER)).registrar
     const plan = await funded.planRelease(NAME, { neighbours })
     expect(plan.assembled.fundingInputs).toEqual([3])
     expect(plan.returned).toBe(BigInt(registry.params.bond) + BigInt(registry.params.gap_value) - plan.fee)
-    const empty = registrarWith(fakeNode({ coins: [] })).registrar
+    const empty = registrarWith(nodeWithGaps(fakeNode({ coins: [] }), LOWER, UPPER)).registrar
     const e = await empty.planRelease(NAME, { neighbours }).catch((e: unknown) => e)
     expect(e).toBeInstanceOf(InsufficientFundingError)
     expect((e as Error).message).toMatch(/one signed funding input of any size/)

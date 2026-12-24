@@ -37,9 +37,10 @@ export interface TxNode {
    */
   readyMass?(options?: NodeCallOptions): Promise<bigint | null>
   /**
-   * The virtual DAA score, which dates every UTXO the node reports. Optional, and its absence is
-   * not an error. Without it this package cannot age a coinbase output, so it can select an
-   * immature one that the node then refuses.
+   * The virtual DAA score, which dates every UTXO the node reports. Optional. Without it this
+   * package cannot age a coinbase output, so it can select an immature one that the node then
+   * refuses. A registration needs it, because the registry opens at a score and a register waits for
+   * its commit to age.
    */
   daaScore?(options?: NodeCallOptions): Promise<bigint>
   /**

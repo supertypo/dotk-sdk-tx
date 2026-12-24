@@ -1,6 +1,6 @@
 {
   "name": "@dotk/sdk-tx",
-  "version": "2.1.0",
+  "version": "3.0.0",
   "description": "Register, transfer and release .k names on Kaspa: build, sign and submit dotk registry transactions",
   "license": "MIT",
   "author": "s@dotk.name",
@@ -54,10 +54,10 @@
     "@noble/hashes": "^2.4.0"
   },
   "peerDependencies": {
-    "@dotk/sdk": "^2.0.0"
+    "@dotk/sdk": "^3.0.0"
   },
   "devDependencies": {
-    "@dotk/sdk": "^2.0.0",
+    "@dotk/sdk": "^3.0.0",
     "@eslint/js": "^10.0.1",
     "@types/node": "^26.4.1",
     "eslint": "^10.9.1",
